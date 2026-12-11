@@ -732,12 +732,9 @@ impl Crate {
         let albums = self.selected_albums();
         let n = albums.len();
         for album in albums {
-            if let Some(Some(d)) = self.album_detail.get_mut(&album.rating_key) {
-                d.rating = Some(f32::from(stars * 2));
-            }
-            self.rate_on_server(album.rating_key.clone(), Some(stars * 2), cx);
+            self.rate_on_server(album.rating_key, Some(stars * 2), true, cx);
         }
-        self.status = format!("Rated {n} album{} {}", if n == 1 { "" } else { "s" }, "★".repeat(stars as usize)).into();
+        self.status = format!("Rating {n} album{} {}", if n == 1 { "" } else { "s" }, "★".repeat(stars as usize)).into();
         self.selection.clear();
         cx.notify();
     }

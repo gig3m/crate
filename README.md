@@ -77,10 +77,23 @@ your browser, then you pick a server and a music library. (You can also enter a
 server address and token by hand.) The sign-in is saved to
 `~/.config/crate/account.toml` (readable only by you).
 
-Crate talks only to plex.tv (to sign in and find your servers) and to your own
-Plex server. Plays, ratings and playlist changes are written to your server like
+Crate contacts plex.tv for sign-in and discovery and your Plex server for music.
+The optional AutoEQ browser downloads its index and selected profiles from
+GitHub (raw.githubusercontent.com). Plays, ratings and playlist changes are written to your server like
 any Plex player's, so they show up in other Plex apps (and Last.fm, if your
 server scrobbles).
+
+Crate keeps pins, the resume queue and streaming caches separate for each
+server, library and sign-in token. A new token starts a fresh set. Older
+unscoped pins and resume files stay in `~/.config/crate` and are not imported
+automatically. If the old queue and pins belong to the saved sign-in, close
+Crate and run `crate-player --import-legacy`. It copies the original files into
+the saved library and skips any file already present there. This command
+ignores environment sign-in overrides. Albums you explicitly keep offline
+remain stored per server.
+
+If Crate can't verify the server at startup, it opens offline. Restart Crate
+when the server is reachable to reconnect.
 
 ## Keys
 

@@ -446,6 +446,7 @@ impl Client {
         // not hang: every request gets these unless it sets its own (the
         // library listing and offline downloads do).
         let http = reqwest::Client::builder()
+            .redirect(crate_audio::plex_redirects())
             .pool_max_idle_per_host(16)
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(45))
@@ -1850,7 +1851,7 @@ fn art_cache_path(thumb: &str) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     thumb.hash(&mut h);
-    cache_dir().join("art").join(format!("{:016x}.jpg", h.finish()))
+    cache_dir().join("art").join(crate::account::scope()).join(format!("{:016x}.jpg", h.finish()))
 }
 
 /// Write via a temp file + rename so a crash never leaves a torn file.
@@ -1874,6 +1875,7 @@ pub async fn run(
     mut search_rx: mpsc::UnboundedReceiver<SearchRequest>,
     mut hubs_rx: mpsc::UnboundedReceiver<HubsRequest>,
     mut artist_rx: mpsc::UnboundedReceiver<ArtistRequest>,
+    mut reload_rx: mpsc::UnboundedReceiver<()>,
 ) {
     {
         let client = client.clone();
@@ -1932,7 +1934,7 @@ pub async fn run(
         });
     }
     // Cache first: paint from disk, then refresh from the server.
-    let lib_cache = cache_dir().join(format!("albums-{section}.json"));
+    let lib_cache = cache_dir().join(format!("albums-{}.json", crate::account::scope()));
     let t = std::time::Instant::now();
     if let Ok(bytes) = std::fs::read(&lib_cache)
         && let Ok(cached) = serde_json::from_slice::<Vec<Album>>(&bytes)
@@ -1941,7 +1943,12 @@ pub async fn run(
         let _ = albums_tx.send(("cache", Ok(cached)));
     }
     let t = std::time::Instant::now();
-    let albums = client.albums(&section).await;
+    let mut albums = client.albums(&section).await;
+    // Test hook: leave this album out of the first fetch, as if it was
+    // added to the server after launch.
+    if let (Ok(a), Ok(k)) = (&mut albums, std::env::var("CRATE_DROP_ALBUM")) {
+        a.retain(|a| a.rating_key != k);
+    }
     if let Ok(a) = &albums {
         eprintln!("[crate] fetched {} albums in {:?}", a.len(), t.elapsed());
         if let Ok(json) = serde_json::to_vec(a) {
@@ -1949,6 +1956,26 @@ pub async fn run(
         }
     }
     let _ = albums_tx.send(("plex", albums));
+    {
+        // Albums added on the server since launch: the app asks for the
+        // library again (Home or search showed an album it lacks).
+        let (client, section, albums_tx) = (client.clone(), section.clone(), albums_tx.clone());
+        tokio::spawn(async move {
+            while reload_rx.recv().await.is_some() {
+                // Requests that piled up meanwhile are answered by this fetch.
+                while reload_rx.try_recv().is_ok() {}
+                let albums = client.albums(&section).await;
+                if let Ok(a) = &albums
+                    && let Ok(json) = serde_json::to_vec(a)
+                {
+                    let _ = write_atomic(&lib_cache, &json);
+                }
+                if albums_tx.send(("plex", albums)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     let limit = Arc::new(Semaphore::new(8));
     while let Some(req) = art_rx.recv().await {

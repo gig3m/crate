@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Crate, plex::Track};
 
 #[derive(Serialize, Deserialize)]
-struct Saved {
+pub(crate) struct Saved {
     context: String,
     context_key: Option<String>,
     tracks: Vec<Track>,
@@ -31,7 +31,7 @@ fn path() -> std::path::PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("crate/resume.json")
+    base.join("crate/libraries").join(crate::account::scope()).join("resume.json")
 }
 
 impl Crate {
@@ -79,7 +79,7 @@ impl Crate {
         // Left in the last seconds of a track: start it from the top rather
         // than seeking to (or past) its end.
         let len = s.tracks[idx].duration_ms;
-        let elapsed = if len > 0 && s.elapsed_ms + 5000 >= len { 0 } else { s.elapsed_ms };
+        let elapsed = if len > 0 && s.elapsed_ms.saturating_add(5000) >= len { 0 } else { s.elapsed_ms };
         self.shuffle = s.shuffle;
         let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.shuffle, repeat: self.repeat });
         for t in &s.tracks {

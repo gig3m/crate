@@ -162,7 +162,7 @@ impl Crate {
             Item::Hit(h) if h.kind == "album" => {
                 match self.albums.iter().position(|a| a.rating_key == h.rating_key) {
                     Some(ix) => self.play_album(ix, cx),
-                    None => self.say(format!("{} isn't in the loaded library yet", h.title)),
+                    None => self.album_when_loaded(&h.rating_key, &h.title, true, cx),
                 }
                 self.close_palette(window, cx);
             }

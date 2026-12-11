@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "crate-player"
-version = "0.2.4"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -1218,8 +1218,10 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "symphonia",
  "symphonia-core",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
  "zbus 5.19.0",

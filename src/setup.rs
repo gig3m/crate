@@ -38,7 +38,7 @@ impl Setup {
         Setup {
             theme,
             rt,
-            http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default(),
+            http: account::http_client(),
             step: Step::Start,
             run: Default::default(),
             url_in: cx.new(|cx| InputState::new(window, cx).placeholder("http://my-server:32400")),
@@ -181,8 +181,15 @@ impl Setup {
         self.step = Step::Working(format!("Checking {url}…"));
         let http = self.http.clone();
         let (u2, t2) = (url.clone(), token.clone());
-        self.call(cx, async move { account::music_sections(&http, &u2, &t2).await }, move |this, res, cx| match res {
-            Ok(sections) => this.libraries(url.clone(), token.clone(), url.clone(), sections, cx),
+        self.call(cx, async move {
+            let id = account::server_identity(&http, &u2).await?;
+            let sections = account::music_sections(&http, &u2, &t2).await?;
+            Ok((id, sections))
+        }, move |this, res, cx| match res {
+            Ok((id, sections)) => {
+                this.found = Some(account::Server { id, name: url.clone(), token: token.clone(), connections: Vec::new() });
+                this.libraries(url.clone(), token.clone(), url.clone(), sections, cx);
+            }
             Err(e) => this.fail(e),
         });
     }
@@ -193,14 +200,9 @@ impl Setup {
         if let Some(s) = self.found.as_ref().filter(|s| s.token == a.token) {
             a.remember(s);
         }
-        // A different server or library: its caches would show the old one's.
-        let changed = account::stored().is_none_or(|old| old.url != a.url || old.section != a.section);
         if let Err(e) = account::save(&a) {
             self.fail(e);
             return;
-        }
-        if changed {
-            account::clear_server_caches();
         }
         match account::relaunch() {
             Ok(()) => cx.quit(),

@@ -1,6 +1,6 @@
 //! Pinned items in the sidebar: playlists, albums, artists, mixes and
-//! stations you choose, in your order. Saved per machine in
-//! ~/.config/crate/pins.json. Pin or unpin from each item's page (the Pin
+//! stations you choose, in your order. Saved per library in
+//! ~/.config/crate/libraries/<scope>/pins.json. Pin or unpin from each item's page (the Pin
 //! button), the sidebar's + (your playlists), or a pin's right-click menu;
 //! drag pins to reorder them.
 
@@ -56,7 +56,7 @@ fn path() -> std::path::PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("crate/pins.json")
+    base.join("crate/libraries").join(crate::account::scope()).join("pins.json")
 }
 
 /// The saved pins, entries this build can't read (kept, so saving doesn't

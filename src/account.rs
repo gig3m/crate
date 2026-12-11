@@ -8,7 +8,7 @@ use std::{io::Write as _, os::unix::fs::OpenOptionsExt, path::PathBuf};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// Server base URL, e.g. http://192.168.1.10:32400.
     pub url: String,
@@ -26,7 +26,7 @@ pub struct Account {
     pub connections: Vec<Conn>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Conn {
     pub uri: String,
     #[serde(default)]
@@ -53,34 +53,54 @@ impl Account {
     }
 }
 
+static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn init_scope(a: &Account) {
+    SCOPE.set(crate_audio::library_scope(&a.server_id, &a.url, &a.section, &a.token)).expect("scope already set");
+}
+
+pub fn scope() -> &'static str {
+    SCOPE.get().expect("library selected")
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder().redirect(crate_audio::plex_redirects()).timeout(std::time::Duration::from_secs(20)).build().expect("Plex client")
+}
+
+fn identity_matches(expected: &str, actual: Option<&str>) -> bool {
+    actual.is_some_and(|id| !id.is_empty() && (expected.is_empty() || expected == id))
+}
+
+pub async fn server_identity(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+    let v: serde_json::Value = http.get(format!("{url}/identity"))
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(2))
+        .send().await?.error_for_status()?.json().await?;
+    let id = v["MediaContainer"]["machineIdentifier"].as_str().filter(|id| !id.is_empty()).context("missing Plex server identity")?;
+    Ok(id.to_owned())
+}
+
 /// At launch: make sure the saved address is still this server, and move
 /// to a better one when it isn't (bounded to ~5 s; a relay address is used
 /// for the session but never saved), or when it isn't the best (a remote or
 /// relay address saved while away): a local one that answers within 300 ms
 /// is used now, else the search goes on in the background for next launch.
 pub async fn ensure_reachable(mut a: Account) -> Account {
-    let http = reqwest::Client::new();
+    let http = http_client();
     // The saved address must still be this server (not some other host that
     // now answers there): check its machine id when we know it.
-    let ok = async {
-        let v: serde_json::Value = http
-            .get(format!("{}/identity", a.url))
-            .header("Accept", "application/json")
-            .timeout(std::time::Duration::from_secs(2))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        Some(a.server_id.is_empty() || v["MediaContainer"]["machineIdentifier"].as_str() == Some(a.server_id.as_str()))
-    }
-    .await
-    .unwrap_or(false);
+    let actual = match server_identity(&http, &a.url).await {
+        // A manual address has no alternate route. Give transient network
+        // failures a second chance, never retry an identity mismatch.
+        Err(e) if a.connections.is_empty() && crate::plex::unreachable(&e) => {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            server_identity(&http, &a.url).await.ok()
+        }
+        result => result.ok(),
+    };
+    let ok = identity_matches(&a.server_id, actual.as_deref());
     let saved_rank = a.connections.iter().find(|c| c.uri == a.url).map(|c| rank(c.local, c.uri.starts_with("https://"), c.relay));
-    if a.connections.is_empty() || (ok && saved_rank.is_none_or(|r| r == 0)) {
+    if ok && (a.connections.is_empty() || saved_rank.is_none_or(|r| r == 0)) {
         return a;
     }
     if ok {
@@ -117,27 +137,71 @@ pub async fn ensure_reachable(mut a: Account) -> Account {
         return a;
     }
     let found = tokio::time::timeout(std::time::Duration::from_secs(5), pick_connection_with(&http, &a.as_server(), true)).await;
-    if let Ok(Ok((url, _))) = found
-        && url != a.url
-    {
-        let new_rank = a.connections.iter().find(|c| c.uri == url).map(|c| rank(c.local, true, c.relay)).unwrap_or(3);
-        // Only move when the saved one failed, or the new one is better.
-        if !ok || saved_rank.is_none_or(|r| new_rank < r) {
-            eprintln!("[crate] using {url} instead of {}", a.url);
-            a.url = url;
-            if new_rank < 3 && from_env().is_none() {
-                let _ = save(&a);
-            }
+    if let Ok(Ok((url, _))) = found {
+        let relay = a.connections.iter().any(|c| c.uri == url && c.relay);
+        if !relay && from_env().is_none() {
+            keep_url(&a, &url);
         }
+        a.url = url;
+    } else {
+        // Preserve the selected library and its offline files. Neither the API
+        // nor the audio engine gets a network destination or a credential.
+        eprintln!("[crate] couldn't verify the Plex server, starting offline");
+        a.url = "offline://crate".into();
+        a.token.clear();
     }
     a
 }
 
+#[cfg(test)]
+fn path() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().expect("isolated test account");
+    }
+    DIR.with(|d| d.path().join("account.toml"))
+}
+
+#[cfg(not(test))]
 fn path() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
     base.join("crate/account.toml")
+}
+
+/// Older files contain no owner ID. Import only on explicit request, with
+/// no overwrite of either the original or an existing library's state.
+pub fn import_legacy() -> anyhow::Result<()> {
+    let _lock = lock()?;
+    let a = stored().context("no saved sign-in")?;
+    let root = path().parent().context("config directory")?.to_owned();
+    let dest = root.join("libraries").join(crate_audio::library_scope(&a.server_id, &a.url, &a.section, &a.token));
+    let mut found = false;
+    for name in ["pins.json", "resume.json"] {
+        let original = root.join(name);
+        if !original.try_exists()? {
+            continue;
+        }
+        found = true;
+        let target = dest.join(name);
+        if target.try_exists()? {
+            println!("Kept existing {name}");
+            continue;
+        }
+        let data = std::fs::read(&original)?;
+        if name == "pins.json" {
+            serde_json::from_slice::<Vec<serde_json::Value>>(&data)?;
+        } else {
+            serde_json::from_slice::<crate::resume::Saved>(&data)?;
+        }
+        std::fs::create_dir_all(&dest)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dest)?;
+        tmp.write_all(&data)?;
+        tmp.persist_noclobber(target)?;
+        println!("Imported {name} for library {}", a.section);
+    }
+    anyhow::ensure!(found, "no legacy pins or queue found");
+    Ok(())
 }
 
 /// The account from the environment, used only when PLEX_TOKEN, PLEX_URL and
@@ -175,21 +239,21 @@ pub fn save(a: &Account) -> anyhow::Result<()> {
 /// Save `url` as the address of the sign-in `old` was read from, only if
 /// that sign-in is still the stored one (not replaced or signed out since).
 fn keep_url(old: &Account, url: &str) -> bool {
-    let Ok(_lock) = lock() else { return false };
-    match stored().filter(|s| s.url == old.url && s.token == old.token && s.server_id == old.server_id) {
-        Some(mut now) => {
-            now.url = url.to_string();
-            write(&now).is_ok()
-        }
-        None => false,
-    }
+    let mut new = old.clone();
+    new.url = url.into();
+    save_if_current(old, &new).is_ok()
+}
+
+pub fn save_if_current(old: &Account, new: &Account) -> anyhow::Result<()> {
+    let _lock = lock()?;
+    anyhow::ensure!(stored().as_ref() == Some(old), "sign-in changed during server discovery");
+    write(new)
 }
 
 /// Held (an advisory lock on account.lock) while the sign-in is written or
 /// removed, and across the background address upgrade's check and write,
 /// so the upgrade can't resurrect a sign-out or clobber a new sign-in from
-/// another process. (--refresh-server's read, plex.tv lookup and save is
-/// not covered as a whole; it's run by hand.)
+/// another process.
 fn lock() -> anyhow::Result<std::fs::File> {
     let p = path();
     {
@@ -217,21 +281,6 @@ fn write(a: &Account) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
-}
-
-/// Drop caches tied to a server (library list, cover art) when the account
-/// changes, so a new server never shows the old one's library.
-pub fn clear_server_caches() {
-    let dir = crate::plex::cache_dir();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("albums-") && name.ends_with(".json") {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(dir.join("art"));
 }
 
 /// Relaunch Crate as a fresh process that reads the stored account, without
@@ -384,7 +433,7 @@ pub async fn pick_connection_with(http: &reqwest::Client, s: &Server, automatic:
                     .json()
                     .await?; // unauthenticated: the token goes only to a verified server
                 anyhow::ensure!(
-                    want.is_empty() || id["MediaContainer"]["machineIdentifier"].as_str() == Some(want.as_str()),
+                    identity_matches(&want, id["MediaContainer"]["machineIdentifier"].as_str()),
                     "a different server answered at {uri}"
                 );
                 music_sections(&http, &uri, &token).await
@@ -479,5 +528,57 @@ mod private_tests {
         for ip in ["45.33.22.210", "100.63.0.1", "100.128.0.1", "8.8.8.8", "2606:4700::1"] {
             assert!(!is_private(ip.parse().unwrap()), "{ip}");
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn stale_discovery_does_not_restore_a_removed_or_changed_account() {
+        let old = Account { url: "old".into(), section: "1".into(), ..Default::default() };
+        save(&old).unwrap();
+        remove().unwrap();
+        assert!(!keep_url(&old, "new"));
+        assert!(stored().is_none());
+        let switched = Account { section: "2".into(), ..old.clone() };
+        save(&switched).unwrap();
+        assert!(!keep_url(&old, "new"));
+        assert!(keep_url(&switched, "new"));
+        assert_eq!(stored().unwrap().section, "2");
+    }
+
+    #[test]
+    fn explicit_import_preserves_original_and_never_replaces_new_pins() {
+        let a = Account { url: "local".into(), token: "test".into(), section: "1".into(), ..Default::default() };
+        save(&a).unwrap();
+        let root = path().parent().unwrap().to_owned();
+        let legacy = root.join("pins.json");
+        let scoped = root.join("libraries").join(crate_audio::library_scope("", "local", "1", "test")).join("pins.json");
+        std::fs::write(&legacy, "[]").unwrap();
+        assert!(!scoped.exists());
+        import_legacy().unwrap();
+        assert_eq!(std::fs::read_to_string(&scoped).unwrap(), "[]");
+        std::fs::write(&scoped, "[{}]").unwrap();
+        import_legacy().unwrap();
+        assert_eq!(std::fs::read_to_string(&scoped).unwrap(), "[{}]");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "[]");
+    }
+
+    #[test]
+    fn verify_identity() {
+        assert!(identity_matches("known", Some("known")));
+        assert!(!identity_matches("known", Some("other")));
+        assert!(!identity_matches("known", None));
+        assert!(!identity_matches("", Some("")));
+    }
+
+    #[tokio::test]
+    async fn failed_verification_cannot_reuse_credentials() {
+        let a = Account { url: "invalid".into(), token: "secret".into(), server_id: "known".into(), ..Default::default() };
+        let offline = ensure_reachable(a).await;
+        assert!(offline.token.is_empty());
+        assert_eq!(offline.url, "offline://crate");
     }
 }

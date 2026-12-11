@@ -169,7 +169,7 @@ impl Source {
                 // One transcode session per open, so a reopen (seek, restart)
                 // never shares a server-side job with an attempt being dropped.
                 let session = format!("crate-{}-{}", std::process::id(), ATTEMPT.fetch_add(1, Ordering::Relaxed));
-                let d: serde_json::Value = reqwest::blocking::Client::new()
+                let d: serde_json::Value = plex_client()
                     .get(prepare.replace("{session}", &session))
                     .header("X-Plex-Token", token.as_str())
                     .header("X-Plex-Client-Identifier", TRANSCODE_CLIENT)
@@ -254,10 +254,14 @@ impl Drop for Transcode {
     }
 }
 
+fn plex_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder().redirect(crate::plex_redirects()).build().expect("Plex audio client")
+}
+
 /// Ask Plex to end a transcode session, off-thread.
 fn stop_transcode(url: String, token: String) {
     let _ = std::thread::Builder::new().name("transcode-stop".into()).spawn(move || {
-        let _ = reqwest::blocking::Client::new()
+        let _ = plex_client()
             .get(url)
             .header("X-Plex-Token", token)
             .header("X-Plex-Client-Identifier", TRANSCODE_CLIENT)
@@ -369,7 +373,7 @@ impl Progressive {
         // One temp file per attempt: overlapping downloads of the same track
         // (seek, restart) never share or truncate each other's file.
         // Request first, so a 404 or auth failure surfaces as itself.
-        let http = reqwest::blocking::Client::new();
+        let http = plex_client();
         let mut resp = http.get(url).header("X-Plex-Token", token).header("X-Plex-Client-Identifier", client).send()?.error_for_status()?;
         let (url, token, client) = (url.to_string(), token.to_string(), client.to_string());
         // What a resume must still be: the same file (If-Range answers the

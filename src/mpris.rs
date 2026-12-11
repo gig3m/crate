@@ -16,6 +16,7 @@ pub enum Transport {
     Seek(i64),
     /// Absolute position in ms within the current track.
     SetPosition(u64),
+    SeekTrack(u64, usize, u64),
     Stop,
     SetShuffle(bool),
     SetRepeat(crate::queue::Repeat),
@@ -86,8 +87,12 @@ pub fn start(cmds: mpsc::UnboundedSender<Transport>) -> mpsc::UnboundedSender<Up
                 }
                 {
                     let c = cmds.clone();
-                    player.connect_set_position(move |_, _id, pos: Time| {
-                        let _ = c.send(Transport::SetPosition(pos.as_millis().max(0) as u64));
+                    player.connect_set_position(move |_, id, pos: Time| {
+                        if let Some((queue, index)) = parse_track(id.as_str())
+                            && let Ok(ms) = u64::try_from(pos.as_millis())
+                        {
+                            let _ = c.send(Transport::SeekTrack(queue, index, ms));
+                        }
                     });
                 }
                 {
@@ -169,4 +174,19 @@ pub fn start(cmds: mpsc::UnboundedSender<Transport>) -> mpsc::UnboundedSender<Up
         })
         .unwrap();
     tx
+}
+
+fn parse_track(id: &str) -> Option<(u64, usize)> {
+    let (queue, index) = id.strip_prefix("/io/crate/track/")?.split_once('_')?;
+    Some((queue.parse().ok()?, index.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn desktop_seek_identifies_queue_and_position() {
+        assert_eq!(super::parse_track("/io/crate/track/12_7"), Some((12, 7)));
+        assert_eq!(super::parse_track("/other/12_7"), None);
+        assert_eq!(super::parse_track("/io/crate/track/17"), None);
+    }
 }

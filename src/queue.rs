@@ -55,6 +55,7 @@ impl Crate {
             return Source::File(kept);
         }
         let (base, token) = self.plex.clone();
+        let scope = crate::account::scope();
         let id = t.part_key.split('/').nth(3).unwrap_or("x").to_string();
         let kbps = self.transcode_kbps();
         if kbps > 0 {
@@ -74,7 +75,7 @@ impl Crate {
                 url: format!("{base}/music/:/transcode/universal/start.ogg?{q}"),
                 token,
                 // Keeps `part-<id>.` so the engine label still names the part.
-                cache: crate::plex::audio_cache_dir().join(format!("part-{id}.tx{kbps}.ogg")),
+                cache: crate::plex::audio_cache_dir().join(format!("part-{id}.{scope}.tx{kbps}.ogg")),
                 prepare: Some(format!("{base}/music/:/transcode/universal/decision?{q}")),
                 len_ms: (t.duration_ms > 0).then_some(t.duration_ms),
                 start_ms: 0,
@@ -84,7 +85,7 @@ impl Crate {
         Source::Http {
             url: format!("{base}{}", t.part_key),
             token,
-            cache: crate::plex::audio_cache_dir().join(format!("part-{id}.{ext}")),
+            cache: crate::plex::audio_cache_dir().join(format!("part-{id}.{scope}.{ext}")),
             prepare: None,
             len_ms: None,
             start_ms: 0,

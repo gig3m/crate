@@ -5,7 +5,7 @@ use gpui::{Context, FontWeight, ObjectFit, div, img, prelude::*, px, rgb, unifor
 use crate::{
     Crate, PAD_X, fmt_ms,
     library::{GRID_GAP_X, LibFilter},
-    plex::{HistoryItem, Track},
+    plex::Track,
     shell::MONO,
     theme::Theme,
 };
@@ -42,10 +42,6 @@ impl Crate {
                     }
                     if let Ok(Ok(h)) = res {
                         this.update(cx, |this, cx| {
-                            let thumbs: Vec<String> = h.iter().take(40).map(|x| x.thumb.clone()).collect();
-                            for th in thumbs {
-                                this.request_thumb(&th);
-                            }
                             // History doesn't carry ratings: fetch the ones not known yet.
                             let mut keys: Vec<String> = Vec::new();
                             for it in &h {
@@ -77,10 +73,6 @@ impl Crate {
                     }
                     if let Ok(Ok(v)) = res {
                         this.update(cx, |this, cx| {
-                            let thumbs: Vec<String> = v.iter().take(40).map(|x| x.0.thumb.clone()).collect();
-                            for th in thumbs {
-                                this.request_thumb(&th);
-                            }
                             this.top_tracks = Some(v);
                             cx.notify();
                         })
@@ -113,9 +105,9 @@ impl Crate {
     }
 
     pub(crate) fn artists_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.artist_cache_for != self.albums.len() {
+        if self.artist_cache_dirty {
             self.artist_cache = self.artists();
-            self.artist_cache_for = self.albums.len();
+            self.artist_cache_dirty = false;
         }
         let n = self.artist_cache.len();
         let cols = self.cols.max(1);
@@ -248,65 +240,48 @@ impl Crate {
         let Some(top) = self.top_tracks.as_ref() else {
             return self.page_waiting("Most played", "tracks", t, cx);
         };
-        let rows: Vec<_> = top
-            .iter()
-            .enumerate()
-            .map(|(i, (tr, plays))| {
-                // The list is read at click time, not copied into every row.
-                self.track_row(i, tr, format!("{plays} plays · {}", fmt_ms(tr.duration_ms)), t, cx).on_click(cx.listener(move |this, _, _, cx| {
-                    let all: Vec<Track> = this.top_tracks.as_ref().map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
-                    if i < all.len() {
+        let rows = uniform_list("tracks", top.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            range.filter_map(|i| {
+                let (tr, plays) = this.top_tracks.as_ref()?.get(i)?.clone();
+                this.request_thumb(&tr.thumb);
+                let row = this.track_row(i, &tr, format!("{plays} plays · {}", fmt_ms(tr.duration_ms)), &this.theme, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let all = this.top_tracks.iter().flatten().map(|x| x.0.clone()).collect();
                         this.start_queue("Most played".into(), None, all, i, cx);
-                    }
-                }))
-            })
-            .collect();
-        div()
-            .id("tracks")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
+                    }));
+                Some(div().px(px(PAD_X)).child(row))
+            }).collect::<Vec<_>>()
+        })).flex_1();
+        div().flex_1().min_h_0().flex().flex_col()
             .child(title("Most played", format!("your top {} tracks", top.len()), t))
-            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().flex_col().children(rows))
-            .into_any_element()
+            .child(rows).into_any_element()
     }
 
     pub(crate) fn history_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(h) = self.history.as_ref() else {
             return self.page_waiting("History", "history", t, cx);
         };
-        let rows: Vec<_> = h
-            .iter()
-            .enumerate()
-            .map(|(i, it): (usize, &HistoryItem)| {
+        let rows = uniform_list("history", h.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            range.filter_map(|i| {
+                let it = this.history.as_ref()?.get(i)?.clone();
                 let tr = Track {
-                    rating_key: it.rating_key.clone(),
-                    title: it.title.clone(),
-                    artist: it.artist.clone(),
-                    duration_ms: 0,
-                    part_key: String::new(),
-                    album_key: it.album_key.clone(),
-                    album_title: it.album.clone(),
-                    thumb: it.thumb.clone(),
+                    rating_key: it.rating_key,
+                    title: it.title,
+                    artist: it.artist,
+                    album_key: it.album_key,
+                    album_title: it.album,
+                    thumb: it.thumb,
                     ..Default::default()
                 };
-                let (ak, tk) = (it.album_key.clone(), it.rating_key.clone());
-                self.track_row(i, &tr, crate::home::ago(it.viewed_at), t, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| this.play_track_in_album(&ak, tk.clone(), cx)))
-            })
-            .collect();
-        div()
-            .id("history")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
+                this.request_thumb(&tr.thumb);
+                let row = this.track_row(i, &tr, crate::home::ago(it.viewed_at), &this.theme, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.play_track_in_album(&tr.album_key, tr.rating_key.clone(), cx)));
+                Some(div().px(px(PAD_X)).child(row))
+            }).collect::<Vec<_>>()
+        })).flex_1();
+        div().flex_1().min_h_0().flex().flex_col()
             .child(title("History", "plays from every client on your server".into(), t))
-            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().flex_col().children(rows))
-            .into_any_element()
+            .child(rows).into_any_element()
     }
 
     pub(crate) fn playlists_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -372,7 +347,7 @@ impl Crate {
                 };
                 let can_retry = job.is_none() && !a.complete && !queued;
                 let rk = a.key.clone();
-                let ix = self.albums.iter().position(|x| x.rating_key == a.key);
+                let open_key = a.key.clone();
                 let key = a.key.clone();
                 div()
                     .id(("kept", i))
@@ -395,7 +370,17 @@ impl Crate {
                             .cursor_pointer()
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text_strong)).truncate().child(a.title.clone()))
                             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).truncate().child(a.artist.clone()))
-                            .when_some(ix, |d, ix| d.on_click(cx.listener(move |this, _, _, cx| this.open_album(ix, cx)))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ix) = this.albums.iter().position(|x| x.rating_key == open_key) {
+                                    this.open_album(ix, cx);
+                                } else if let Some(tracks) = this.offline_tracks(&open_key) {
+                                    // The disposable library cache may be missing on first offline launch.
+                                    this.start_queue(a.title.clone(), Some(open_key.clone()), tracks, 0, cx);
+                                } else {
+                                    this.say("No tracks from this album are available offline");
+                                    cx.notify();
+                                }
+                            })),
                     )
                     .child(
                         div()

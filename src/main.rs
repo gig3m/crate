@@ -62,6 +62,14 @@ use plex::{Album, ArtRequest, ArtResult, ArtistInfo, ArtistRequest, HubsRequest,
 
 gpui::actions!(crate_app, [PlayPause, NextTrack, PrevTrack, SeekForward, SeekBack, Back, FocusSearch, ToggleNowPlaying, PaletteRadio, Rate1, Rate2, Rate3, Rate4, Rate5, GoHome, GoStations, ShowLyrics, ShowQueue, VolumeUp, VolumeDown, CursorNext, CursorPrev, ActivateCursor, MarkCursor, RadioFromSelection]);
 
+/// An album to open or play once the reloaded library has it. A play
+/// carries the play intent it was asked at, so a newer play wins.
+struct PendingAlbum {
+    key: String,
+    title: String,
+    play: Option<u64>,
+}
+
 #[derive(Clone)]
 // One View at a time (plus the back/forward stacks): the Artist variant's
 // size doesn't matter here.
@@ -211,6 +219,13 @@ struct Crate {
     /// Home: the request channel, a load in flight, the last error (retried
     /// with backoff), attempts since the last success, and when it loaded.
     hubs_tx: mpsc::UnboundedSender<HubsRequest>,
+    /// Asks the Plex thread for the album list again (albums added since
+    /// launch), and whether a fetch (the first, or a reload) is on its way.
+    library_tx: mpsc::UnboundedSender<()>,
+    library_fetching: bool,
+    /// An album asked for (opened or played) that the list didn't have yet:
+    /// done when the reloaded list brings it. Cleared by any navigation.
+    pending_album: Option<PendingAlbum>,
     pub(crate) home_loading: bool,
     pub(crate) home_error: Option<String>,
     home_attempts: u32,
@@ -232,9 +247,11 @@ struct Crate {
     /// A mix page to play from the top once its batch is in, with the
     /// play_intent it was asked for under (radio and station buttons).
     mix_autoplay: Option<(String, u64)>,
-    /// Track ratings (0–10, None unrated) set in Crate this session: they
+    /// Track and album ratings confirmed by Plex this session: they
     /// win over everything else.
     ratings: HashMap<String, Option<f32>>,
+    pending_ratings: HashMap<String, PendingRating>,
+    rating_tx: mpsc::UnboundedSender<RatingResult>,
     /// Ratings fetched for lists that don't carry them (History): below
     /// track and album details, which may be fresher.
     fetched_ratings: HashMap<String, Option<f32>>,
@@ -320,7 +337,9 @@ struct Crate {
     top_tracks: Option<Vec<(Track, u64)>>,
     /// Artists derived from the album list: (key, name, album count).
     artist_cache: Vec<(String, String, usize)>,
-    artist_cache_for: usize,
+    artist_cache_dirty: bool,
+    artist_failed: bool,
+    artist_generation: u64,
     artist_scroll: UniformListScrollHandle,
     /// Album rating key -> details (None while loading).
     album_detail: HashMap<String, Option<plex::AlbumDetail>>,
@@ -358,6 +377,7 @@ pub(crate) struct Now {
     paused: bool,
     finished: bool,
     sent_idx: Option<usize>,
+    announcement: usize,
     /// Station key to fetch more tracks from as the queue runs low (radio).
     refill: Option<String>,
     refilling: bool,
@@ -402,6 +422,7 @@ impl Now {
             paused: true,
             finished: false,
             sent_idx: None,
+            announcement: 0,
             refill,
             refilling: false,
             engine_end: 0,
@@ -442,8 +463,18 @@ impl Crate {
         search_tx: mpsc::UnboundedSender<SearchRequest>,
         hubs_tx: mpsc::UnboundedSender<HubsRequest>,
         artist_tx: mpsc::UnboundedSender<ArtistRequest>,
+        library_tx: mpsc::UnboundedSender<()>,
     ) -> Self {
         let hubs_tx_keep = hubs_tx.clone();
+        // One receiver preserves the order in which Plex answered rapid clicks.
+        let (rating_tx, mut rating_rx) = mpsc::unbounded_channel::<RatingResult>();
+        cx.spawn(async move |this, cx| {
+            while let Some(result) = rating_rx.recv().await {
+                if this.update(cx, |this, cx| this.finish_rating(result, cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
         // MPRIS commands arrive from the mpris thread.
         cx.spawn(async move |this, cx| {
             while let Some(t) = transport_rx.recv().await {
@@ -524,11 +555,17 @@ impl Crate {
         // First from the disk cache (if any), then fresh from Plex.
         cx.spawn(async move |this, cx| {
             let mut first = true;
+            // The server's first answer (later ones are reloads).
+            let mut first_plex = true;
             while let Some((from, res)) = albums_rx.recv().await {
             let ok = this.update(cx, |this, cx| {
                 // The server answered with the library: fill in kept albums'
                 // details that older offline indexes lack (once).
-                if from == "plex" && res.is_ok() {
+                let launch = from == "plex" && std::mem::replace(&mut first_plex, false);
+                if from == "plex" {
+                    this.library_fetching = false;
+                }
+                if launch && res.is_ok() {
                     cx.spawn(async move |this, cx| {
                         this.update(cx, |this, cx| this.backfill_kept(cx)).ok();
                     })
@@ -538,6 +575,7 @@ impl Crate {
                     Ok(albums) => {
                         if !first && albums == this.albums {
                             eprintln!("[crate] {} albums · up to date", albums.len());
+                            this.finish_pending_album(cx);
                             return;
                         }
                         eprintln!("[crate] {} albums ({from})", albums.len());
@@ -554,6 +592,7 @@ impl Crate {
                         let old: Vec<Option<String>> =
                             std::iter::once(&this.view).chain(this.back.iter()).chain(this.fwd.iter()).map(|v| key_of(v, &this.albums)).collect();
                         this.albums = albums;
+                        this.artist_cache_dirty = true;
                         // Mix collages read album covers: Home may have landed first.
                         this.request_mix_art();
                         // Same for an open artist page's Appears on covers.
@@ -589,6 +628,9 @@ impl Crate {
                         // A sorted/filtered grid holds indices too.
                         if this.lib_view.is_some() {
                             this.refresh_library(cx);
+                        }
+                        if from == "plex" {
+                            this.finish_pending_album(cx);
                         }
                         if !std::mem::replace(&mut first, false) {
                             cx.notify();
@@ -679,7 +721,19 @@ impl Crate {
                             }
                         }
                     }
-                    Err(e) => this.status = format!("Plex error: {e:#}").into(),
+                    Err(e) => {
+                        if let Some(p) = this.pending_album.take() {
+                            this.say(format!("Couldn't load {}: {e:#}", p.title));
+                        }
+                        // A failed background reload leaves the loaded list in place.
+                        if launch && this.plex.1.is_empty() {
+                            this.say("Couldn't verify Plex. Playing offline until you restart Crate.");
+                        } else if launch {
+                            this.status = format!("Plex error: {e:#}").into();
+                        } else {
+                            eprintln!("[crate] library reload: {e:#}");
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -692,11 +746,32 @@ impl Crate {
 
         // Art results stream back the same way.
         cx.spawn(async move |this, cx| {
+            let mut failures = HashMap::<String, u8>::new();
             while let Some(res) = art_rx.recv().await {
-                if res.bytes.is_some() {
-                    static FIRST_ART: std::sync::Once = std::sync::Once::new();
-                    FIRST_ART.call_once(|| startup_mark("first cover arrived"));
+                if res.bytes.is_none() {
+                    // Keep the request marked in flight while waiting. Retry even
+                    // on static pages, without tying up a download permit.
+                    let count = failures.entry(res.thumb.clone()).or_default();
+                    *count = count.saturating_add(1);
+                    let delay = art_retry_delay(*count);
+                    if delay.is_none() {
+                        failures.remove(&res.thumb);
+                    }
+                    let this = this.clone();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(delay.unwrap_or(Duration::from_secs(300))).await;
+                        this.update(cx, |this, _| {
+                            this.requested.remove(&res.thumb);
+                            if delay.is_some() {
+                                this.request_thumb(&res.thumb);
+                            }
+                        }).ok();
+                    }).detach();
+                    continue;
                 }
+                failures.remove(&res.thumb);
+                static FIRST_ART: std::sync::Once = std::sync::Once::new();
+                FIRST_ART.call_once(|| startup_mark("first cover arrived"));
                 let ok = this
                     .update(cx, |this, cx| {
                         if let Some(bytes) = res.bytes {
@@ -838,6 +913,9 @@ impl Crate {
             page_error: HashMap::new(),
             server_down_until: None,
             hubs_tx: hubs_tx_keep,
+            library_tx,
+            library_fetching: true,
+            pending_album: None,
             home_loading: false,
             home_error: None,
             home_attempts: 0,
@@ -850,6 +928,8 @@ impl Crate {
             mixes: HashMap::new(),
             mix_autoplay: None,
             ratings: HashMap::new(),
+            pending_ratings: HashMap::new(),
+            rating_tx,
             fetched_ratings: HashMap::new(),
             queue_seq: 0,
             play_intent: 0,
@@ -901,7 +981,9 @@ impl Crate {
             history: None,
             top_tracks: None,
             artist_cache: Vec::new(),
-            artist_cache_for: usize::MAX,
+            artist_cache_dirty: true,
+            artist_failed: false,
+            artist_generation: 0,
             artist_scroll: UniformListScrollHandle::new(),
             np_tab: std::env::var("CRATE_NP_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             album_detail: HashMap::new(),
@@ -989,7 +1071,7 @@ impl Crate {
             "album" => {
                 match self.albums.iter().position(|a| a.rating_key == h.rating_key) {
                     Some(ix) => self.open_album(ix, cx),
-                    None => self.say(format!("{} isn't in the loaded library yet", h.title)),
+                    None => self.album_when_loaded(&h.rating_key, &h.title, false, cx),
                 }
             }
             "artist" => {
@@ -1105,11 +1187,16 @@ impl Crate {
     }
 
     fn load_artist_info(&mut self, key: String, cx: &mut Context<Self>) {
+        self.artist_failed = false;
+        self.artist_generation += 1;
+        let generation = self.artist_generation;
+        cx.notify();
         let (reply, rx) = tokio::sync::oneshot::channel();
         let _ = self.artist_tx.send(ArtistRequest { key: key.clone(), reply });
         cx.spawn(async move |this, cx| match rx.await {
             Ok(Ok(info)) => {
                 this.update(cx, |this, cx| {
+                    if this.artist_generation != generation { return; }
                     this.request_artist_art(&info);
                     this.backfill_pin_thumb(crate::pins::PinKind::Artist, &key, &info.thumb);
                     this.request_appears_on(key.clone(), info.title.clone(), cx);
@@ -1122,8 +1209,17 @@ impl Crate {
                 })
                 .ok();
             }
-            Ok(Err(e)) => eprintln!("[crate] artist: {e:#}"),
-            Err(_) => {}
+            error => {
+                if let Ok(Err(e)) = error {
+                    eprintln!("[crate] artist: {e:#}");
+                }
+                this.update(cx, |this, cx| {
+                    if this.artist_generation == generation {
+                        this.artist_failed = true;
+                        cx.notify();
+                    }
+                }).ok();
+            }
         })
         .detach();
     }
@@ -1159,6 +1255,7 @@ impl Crate {
 
     /// Navigate, recording history.
     fn go(&mut self, v: View) {
+        self.pending_album = None;
         let old = std::mem::replace(&mut self.view, v);
         self.compact_playing = false;
         // A selection belongs to the Albums page it was made on.
@@ -1266,6 +1363,16 @@ impl Crate {
 
     fn home_loaded(&mut self, home: plex::Home, cx: &mut Context<Self>) {
         let first = self.home.is_none();
+        // Recently Added (or the hero) names an album added since the
+        // library loaded: fetch the list again so its card opens.
+        let known = |k: &str| self.albums.iter().any(|a| a.rating_key == k);
+        let missing = home.rows.iter().filter(|r| r.kind == "album").flat_map(|r| r.items.iter()).map(|i| &i.rating_key)
+            .chain(home.last_played.iter().map(|(a, _)| &a.rating_key))
+            .find(|k| !known(k));
+        if let Some(k) = missing {
+            eprintln!("[crate] home shows album {k}, not in the loaded library: reloading it");
+            self.reload_library();
+        }
         if first {
             startup_mark("home loaded");
         }
@@ -1288,6 +1395,15 @@ impl Crate {
             if !th.is_empty() && self.requested.insert(th.clone()) {
                 let _ = self.art_tx.send(ArtRequest { thumb: th });
             }
+        }
+        // Test hook (first load only): click the first Recently Added card.
+        let mut hub_click = None;
+        if first
+            && std::env::var_os("CRATE_HUB_CLICK").is_some()
+            && let Some(it) = home.rows.iter().find(|r| r.kind == "album" && r.id.starts_with("music.recent.added")).and_then(|r| r.items.first())
+        {
+            eprintln!("[crate] test: clicking {} ({})", it.title, it.rating_key);
+            hub_click = Some((it.rating_key.clone(), it.title.clone()));
         }
         // Test hooks (first load only): start the Nth station.
         if first
@@ -1323,6 +1439,9 @@ impl Crate {
         }
         let filters: Vec<String> = home.mixes.iter().map(|m| m.2.clone()).collect();
         self.home = Some(home);
+        if let Some((key, title)) = hub_click {
+            self.open_hub_item("album", &key, &title, cx);
+        }
         self.request_mix_art();
         if !filters.is_empty() {
             let section = crate::section();
@@ -1633,6 +1752,7 @@ impl Crate {
             paused: false,
             finished: false,
             sent_idx: None,
+            announcement: 0,
             refill: None,
             refilling: false,
             engine_end: 0,
@@ -1844,7 +1964,7 @@ impl Crate {
     }
 
     fn art_path(album_key: &str) -> std::path::PathBuf {
-        crate::plex::audio_cache_dir().join(format!("art-{album_key}.jpg"))
+        crate::plex::audio_cache_dir().join(format!("art-{}-{album_key}.jpg", account::scope()))
     }
 
     /// (Re)start the engine at album track `idx`, `ms` into it.
@@ -1883,8 +2003,10 @@ impl Crate {
             now.rep_elapsed = 0;
         }
         self.engine = None; // dropping stops the old one
-        let range = self.engine_slice(&self.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default(), idx);
-        let mut queue = self.sources(&self.now.as_ref().map(|n| n.tracks[range.clone()].to_vec()).unwrap_or_default(), None);
+        let Some(now) = self.now.as_ref() else { return };
+        let tracks = &now.tracks;
+        let range = self.engine_slice(tracks, idx);
+        let mut queue = self.sources(&tracks[range.clone()], None);
         // A seek into a transcoded track that isn't cached: Plex starts the
         // encode there rather than from 0:00.
         if ms > 0
@@ -1964,7 +2086,9 @@ impl Crate {
         // Pause and Stop cancel a queue still waiting on loudness; anything that
         // starts playback goes through play_from, which supersedes it. A no-op
         // (Next at the end) leaves the wait alone.
-        if matches!(t, Transport::Stop | Transport::Pause) {
+        if cancels_play(t, self.now.as_ref().is_some_and(|n| !n.paused && !n.finished)) {
+            // Invalidate album, station and mix requests even before a queue exists.
+            self.play_intent += 1;
             self.pending_start = None;
         }
         let Some(now) = self.now.as_mut() else { return };
@@ -2041,6 +2165,11 @@ impl Crate {
                 // A seek while paused stays paused.
                 self.start_paused = now.paused && !now.finished;
                 self.play_from(idx, to, cx);
+            }
+            Transport::SeekTrack(queue, announcement, ms) => {
+                if now.sent_idx == Some(now.idx) && (queue, announcement) == (now.queue_id, now.announcement) {
+                    self.transport(Transport::SetPosition(ms), cx);
+                }
             }
             Transport::SetPosition(ms) => {
                 // Clamped like relative seeks: a seek to the very end (a drag
@@ -2138,18 +2267,18 @@ impl Crate {
         // Cover arrived after the track was announced: write it and re-announce.
         let cur = &now.tracks[now.idx];
         let art = Self::art_path(&cur.album_key);
-        if !art.exists()
-            && let Some(img) = self.art.get(&cur.thumb)
-                && std::fs::write(&art, img.bytes()).is_ok() {
-                    now.sent_idx = None;
-                }
+        let new_art = !art.exists() && self.art.get(&cur.thumb).is_some_and(|img| std::fs::write(&art, img.bytes()).is_ok());
         let announced = now.sent_idx != Some(now.idx);
         if announced {
+            // Queue edits can put a different song at a previously played index.
+            now.announcement += 1;
+        }
+        if announced || new_art {
             now.sent_idx = Some(now.idx);
             let tr = &now.tracks[now.idx];
             let art = Self::art_path(&tr.album_key);
             let _ = self.mpris.send(MprisUpdate::Track {
-                id: tr.part_key.split('/').nth(3).unwrap_or("0").to_string(),
+                id: format!("{}_{}", now.queue_id, now.announcement),
                 title: tr.title.clone(),
                 artist: tr.artist.clone(),
                 album: tr.album_title.clone(),
@@ -2436,8 +2565,8 @@ impl Crate {
     /// A track's rating (0–10): set in Crate this session, else from its
     /// details, its album's stats, a fetch, or what the track came with.
     pub(crate) fn rating_of(&self, tr: &Track) -> Option<f32> {
-        if let Some(r) = self.ratings.get(&tr.rating_key) {
-            return *r;
+        if let Some(r) = self.session_rating(&tr.rating_key) {
+            return r;
         }
         if let Some(Some(d)) = self.track_detail.get(&tr.rating_key) {
             return d.rating;
@@ -2495,34 +2624,47 @@ impl Crate {
         // Clear only when the click matches the stored value exactly; a half-star
         // rating from another client (shown rounded down) gets set, not cleared.
         let new = if current == Some(f32::from(stars * 2)) { None } else { Some(stars * 2) };
-        self.ratings.insert(rk.clone(), new.map(f32::from));
-        // The queue is saved for resume with its tracks: keep theirs current.
-        if let Some(n) = self.now.as_mut() {
-            for t in n.tracks.iter_mut().filter(|t| t.rating_key == rk) {
-                t.rating = new.map(f32::from);
-            }
-        }
-        if let Some(Some(d)) = self.track_detail.get_mut(&rk) {
-            d.rating = new.map(f32::from);
-        }
-        for a in self.album_detail.values_mut().flatten() {
-            if let Some(s) = a.stats.get_mut(&rk) {
-                s.1 = new.map(f32::from);
-            }
-        }
-        self.rate_on_server(rk, new, cx);
+        self.rate_on_server(rk, new, false, cx);
     }
 
     pub(crate) fn rate_album(&mut self, key: String, stars: u8, cx: &mut Context<Self>) {
-        let Some(Some(d)) = self.album_detail.get_mut(&key) else { return };
-        let new = if d.rating == Some(f32::from(stars * 2)) { None } else { Some(stars * 2) };
-        d.rating = new.map(f32::from);
-        self.rate_on_server(key, new, cx);
+        let Some(Some(d)) = self.album_detail.get(&key) else { return };
+        let shown = self.session_rating(&key).unwrap_or(d.rating);
+        let new = if shown == Some(f32::from(stars * 2)) { None } else { Some(stars * 2) };
+        self.rate_on_server(key, new, true, cx);
     }
 
-    fn rate_on_server(&mut self, key: String, rating: Option<u8>, cx: &mut Context<Self>) {
+    // Outer None means use the library value. Inner None means explicitly unrated.
+    fn session_rating(&self, key: &str) -> Option<Option<f32>> {
+        self.pending_ratings.get(key).map(|r| r.latest).or_else(|| self.ratings.get(key).copied())
+    }
+
+    fn rate_on_server(&mut self, key: String, rating: Option<u8>, album: bool, cx: &mut Context<Self>) {
+        let pending = self.pending_ratings.entry(key.clone()).or_insert(PendingRating { latest: None, remaining: 0, album });
+        pending.latest = rating.map(f32::from);
+        pending.remaining += 1;
+        queue_write(Write::Rate(key, rating, self.rating_tx.clone()));
         cx.notify();
-        queue_write(Write::Rate(key, rating));
+    }
+
+    fn finish_rating(&mut self, result: RatingResult, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_ratings.get_mut(&result.key) else { return };
+        // Optimistic clicks never overwrite server details or the resume file.
+        if let Some(value) = pending.resolve(result.rating, result.ok) {
+            self.ratings.insert(result.key.clone(), value);
+            if !pending.album && let Some(n) = self.now.as_mut() {
+                for t in n.tracks.iter_mut().filter(|t| t.rating_key == result.key) {
+                    t.rating = value;
+                }
+            }
+        }
+        if pending.remaining == 0 {
+            self.pending_ratings.remove(&result.key);
+            if !result.ok {
+                self.say("Couldn't save rating to Plex. Restored the previous rating.");
+            }
+            cx.notify();
+        }
     }
 
     fn request_track_detail(&mut self, rk: String, cx: &mut Context<Self>) {
@@ -2659,10 +2801,50 @@ impl Crate {
         match kind {
             "album" => match self.albums.iter().position(|a| a.rating_key == key) {
                 Some(ix) => self.open_album(ix, cx),
-                None => self.say(format!("{title} isn't in the loaded library yet")),
+                None => self.album_when_loaded(key, title, false, cx),
             },
             "artist" => self.open_artist(key.to_string(), title.to_string(), cx),
             _ => {}
+        }
+    }
+
+    /// Fetch the album list again, unless the first fetch or a reload is
+    /// still on its way (its answer will do).
+    fn reload_library(&mut self) {
+        if !self.library_fetching {
+            self.library_fetching = true;
+            let _ = self.library_tx.send(());
+        }
+    }
+
+    /// An album the list doesn't have (added since it loaded): reload the
+    /// list and open (or play) the album when it arrives.
+    pub(crate) fn album_when_loaded(&mut self, key: &str, title: &str, play: bool, cx: &mut Context<Self>) {
+        let play = play.then(|| {
+            self.play_intent += 1;
+            self.play_intent
+        });
+        self.pending_album = Some(PendingAlbum { key: key.to_string(), title: title.to_string(), play });
+        self.reload_library();
+        self.say(format!("Loading {title}…"));
+        cx.notify();
+    }
+
+    /// The album list was replaced by the server's: carry out a pending
+    /// open or play, or say the album still isn't there.
+    fn finish_pending_album(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.pending_album.take() else { return };
+        match self.albums.iter().position(|a| a.rating_key == p.key) {
+            Some(ix) if p.play.is_some() => {
+                if p.play == Some(self.play_intent) {
+                    self.play_album(ix, cx);
+                }
+            }
+            Some(ix) => {
+                self.now_playing = false;
+                self.open_album(ix, cx);
+            }
+            None => self.say(format!("{} isn't in this library", p.title)),
         }
     }
 
@@ -3173,6 +3355,18 @@ static SECTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Whether the server address in use is remote (set once at launch).
 pub(crate) static REMOTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+fn art_retry_delay(attempt: u8) -> Option<Duration> {
+    match attempt {
+        1 => Some(Duration::from_secs(2)),
+        2 => Some(Duration::from_secs(15)),
+        _ => None,
+    }
+}
+
+fn cancels_play(command: Transport, playing: bool) -> bool {
+    matches!(command, Transport::Stop | Transport::Pause) || (playing && matches!(command, Transport::PlayPause))
+}
+
 /// The bitrate in a transcoded stream's engine label (`…part-<id>.tx<kbps>.ogg`,
 /// or `.mp3` from before Opus).
 fn transcoded_kbps(label: &str) -> Option<u32> {
@@ -3249,15 +3443,32 @@ where
     rx
 }
 
-/// More tracks for a radio: a Plex station/radio key, or `query:<filter>`
-/// for random tracks matching a library filter.
+struct RatingResult {
+    key: String,
+    rating: Option<u8>,
+    ok: bool,
+}
+
+struct PendingRating {
+    latest: Option<f32>,
+    remaining: usize,
+    album: bool,
+}
+
+impl PendingRating {
+    fn resolve(&mut self, value: Option<u8>, ok: bool) -> Option<Option<f32>> {
+        self.remaining -= 1;
+        ok.then(|| value.map(f32::from))
+    }
+}
+
 /// Writes to Plex (timeline reports, ratings) go out one at a time, in
 /// order: if a new track's `playing` overtook the previous track's `stopped`,
 /// the server would close the old session itself and then count the late
 /// `stopped` as a second play; two quick rating clicks must land in order.
 enum Write {
     Timeline(String, &'static str, u64, u64),
-    Rate(String, Option<u8>),
+    Rate(String, Option<u8>, mpsc::UnboundedSender<RatingResult>),
 }
 
 static WRITES: std::sync::OnceLock<mpsc::UnboundedSender<Write>> = std::sync::OnceLock::new();
@@ -3273,7 +3484,11 @@ fn queue_write(w: Write) {
                 while let Some(w) = rx.recv().await {
                     let r = match &w {
                         Write::Timeline(rk, st, t, d) => client.timeline(rk, st, *t, *d).await,
-                        Write::Rate(k, r) => client.rate(k, *r).await,
+                        Write::Rate(k, r, tx) => {
+                            let result = client.rate(k, *r).await;
+                            let _ = tx.send(RatingResult { key: k.clone(), rating: *r, ok: result.is_ok() });
+                            result
+                        }
                     };
                     if let Err(e) = r {
                         eprintln!("[crate] plex write: {e:#}");
@@ -3285,7 +3500,10 @@ fn queue_write(w: Write) {
         tx
     });
     PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if tx.send(w).is_err() {
+    if let Err(e) = tx.send(w) {
+        if let Write::Rate(key, rating, reply) = e.0 {
+            let _ = reply.send(RatingResult { key, rating, ok: false });
+        }
         PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -3339,16 +3557,131 @@ fn main() {
         }
         Some("--help" | "-h") => {
             println!(
-                "Crate {}: a Plex music player.\n\nUsage: crate-player [option]\n\n  (none)            open Crate\n  --sign-out        forget the saved Plex sign-in\n  --import-env      save PLEX_URL, PLEX_TOKEN and PLEX_SECTION from the environment as the sign-in\n  --check-servers   list the servers the plex.tv token in PLEX_TOKEN can reach\n  --version         print the version\n  --help            this help",
+                "Crate {}: a Plex music player.\n\nUsage: crate-player [option]\n\n  (none)            open Crate\n  --sign-out        forget the saved Plex sign-in\n  --import-env      save PLEX_URL, PLEX_TOKEN and PLEX_SECTION from the environment as the sign-in\n  --import-legacy   copy old pins and queue to the saved sign-in without overwriting\n  --check-servers   list the servers the plex.tv token in PLEX_TOKEN can reach\n  --version         print the version\n  --help            this help",
                 env!("CARGO_PKG_VERSION")
             );
             return;
         }
         _ => {}
     }
-    if let Some(a) = std::env::args().skip(1).find(|a| a.starts_with('-') && !matches!(a.as_str(), "--sign-out" | "--import-env" | "--check-servers" | "--refresh-server")) {
+    if let Some(a) = std::env::args().skip(1).find(|a| a.starts_with('-') && !matches!(a.as_str(), "--sign-out" | "--import-env" | "--check-servers" | "--refresh-server" | "--import-legacy")) {
         eprintln!("crate-player: unknown option {a} (see --help)");
         std::process::exit(2);
+    }
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn")).init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    macro_rules! cli_error {
+        ($($arg:tt)*) => {{
+            eprintln!($($arg)*);
+            std::process::exit(1)
+        }};
+    }
+    if args.iter().any(|a| a == "--import-legacy") {
+        if args.len() != 1 || !instance::acquire() {
+            cli_error!("Close Crate and run --import-legacy by itself");
+        }
+        if let Err(e) = account::import_legacy() {
+            cli_error!("Couldn't import old pins or queue: {e:#}");
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--sign-out") {
+        match account::remove() {
+            Ok(()) if account::from_env().is_some() => {
+                println!("Removed the saved sign-in, but PLEX_TOKEN/PLEX_URL/PLEX_SECTION in this environment still sign Crate in.")
+            }
+            Ok(()) => println!("Signed out: Crate will show its sign-in screen next launch."),
+            Err(e) => cli_error!("couldn't remove the account: {e}"),
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--import-env") {
+        // Save PLEX_URL / PLEX_TOKEN / PLEX_SECTION from the environment as
+        // Crate's own sign-in (the token is never printed).
+        match account::from_env() {
+            Some(a) => match account::save(&a) {
+                Ok(()) => println!("Saved the Plex sign-in for {} (library {}).", a.url, a.section),
+                Err(e) => cli_error!("couldn't save: {e:#}"),
+            },
+            None => cli_error!("--import-env needs PLEX_TOKEN, PLEX_URL and PLEX_SECTION in the environment"),
+        }
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    if args.iter().any(|a| a == "--check-servers") {
+        // Diagnostic: what sign-in would pick for the plex.tv token in PLEX_TOKEN (not printed).
+        let Some(token) = std::env::var("PLEX_TOKEN").ok().filter(|t| !t.is_empty()) else {
+            cli_error!("--check-servers needs PLEX_TOKEN");
+        };
+        rt.block_on(async {
+            let http = account::http_client();
+            match account::servers(&http, &token).await {
+                Ok(list) => {
+                    let mut failed = false;
+                    for s in list {
+                        match account::pick_connection(&http, &s).await {
+                            Ok((url, sections)) => println!("{}: {url} music libraries {:?}", s.name, sections),
+                            Err(e) => { failed = true; eprintln!("{}: {e:#}", s.name); }
+                        }
+                    }
+                    if failed { std::process::exit(1); }
+                }
+                Err(e) => cli_error!("servers: {e:#}"),
+            }
+        });
+        return;
+    }
+    if args.iter().any(|a| a == "--refresh-server") {
+        // Fill in the stored account's server id and addresses from plex.tv
+        // (needed for finding the server again on another network).
+        let Some(mut a) = account::stored() else {
+            cli_error!("no saved sign-in");
+        };
+        rt.block_on(async {
+            let http = account::http_client();
+            match account::servers(&http, &a.token).await {
+                Ok(list) => {
+                    // The saved machine id, else the id the saved URL reports,
+                    // else the only server this token belongs to; never a name.
+                    let probed: Option<String> = async {
+                        let v: serde_json::Value =
+                            http.get(format!("{}/identity", a.url)).header("Accept", "application/json").send().await.ok()?.json().await.ok()?;
+                        v["MediaContainer"]["machineIdentifier"].as_str().map(String::from)
+                    }
+                    .await;
+                    let want = if a.server_id.is_empty() { probed } else { Some(a.server_id.clone()) };
+                    let by_token: Vec<_> = list.iter().filter(|s| s.token == a.token).collect();
+                    let pick = match want {
+                        Some(id) => list.iter().find(|s| s.id == id),
+                        None if by_token.len() == 1 => Some(by_token[0]),
+                        None => None,
+                    };
+                    match pick {
+                        Some(s) => {
+                            let old = a.clone();
+                            a.remember(s);
+                            match account::save_if_current(&old, &a) {
+                                Ok(()) => println!("Saved {} addresses for {}.", a.connections.len(), a.server),
+                                Err(e) => cli_error!("couldn't save: {e:#}"),
+                            }
+                        }
+                        None => cli_error!("can't tell which server {} is (no saved id or unique token match)", a.url),
+                    }
+                }
+                Err(e) => cli_error!("servers: {e:#}"),
+            }
+        });
+        return;
+    }
+    startup_mark("runtime up");
+    let Some(acct) = account::load() else {
+        run_setup(rt);
+        return;
+    };
+    // One Crate at a time: a second launch raises the first and exits.
+    if !instance::acquire() {
+        instance::hand_off();
+        return;
     }
     // The track cache: make sure it exists (a missing folder fails every
     // stream), and keep it under its cap, now and every half hour.
@@ -3367,111 +3700,11 @@ fn main() {
             }
         });
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn")).init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--sign-out") {
-        match account::remove() {
-            Ok(()) if account::from_env().is_some() => {
-                println!("Removed the saved sign-in, but PLEX_TOKEN/PLEX_URL/PLEX_SECTION in this environment still sign Crate in.")
-            }
-            Ok(()) => println!("Signed out: Crate will show its sign-in screen next launch."),
-            Err(e) => eprintln!("couldn't remove the account: {e}"),
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--import-env") {
-        // Save PLEX_URL / PLEX_TOKEN / PLEX_SECTION from the environment as
-        // Crate's own sign-in (the token is never printed).
-        match account::from_env() {
-            Some(a) => match account::save(&a) {
-                Ok(()) => println!("Saved the Plex sign-in for {} (library {}).", a.url, a.section),
-                Err(e) => eprintln!("couldn't save: {e:#}"),
-            },
-            None => eprintln!("--import-env needs PLEX_TOKEN, PLEX_URL and PLEX_SECTION in the environment"),
-        }
-        return;
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    if args.iter().any(|a| a == "--check-servers") {
-        // Diagnostic: what sign-in would pick for the plex.tv token in PLEX_TOKEN (not printed).
-        let Some(token) = std::env::var("PLEX_TOKEN").ok().filter(|t| !t.is_empty()) else {
-            eprintln!("--check-servers needs PLEX_TOKEN");
-            return;
-        };
-        rt.block_on(async {
-            let http = reqwest::Client::new();
-            match account::servers(&http, &token).await {
-                Ok(list) => {
-                    for s in list {
-                        match account::pick_connection(&http, &s).await {
-                            Ok((url, sections)) => println!("{}: {url} music libraries {:?}", s.name, sections),
-                            Err(e) => println!("{}: {e:#}", s.name),
-                        }
-                    }
-                }
-                Err(e) => eprintln!("servers: {e:#}"),
-            }
-        });
-        return;
-    }
-    if args.iter().any(|a| a == "--refresh-server") {
-        // Fill in the stored account's server id and addresses from plex.tv
-        // (needed for finding the server again on another network).
-        let Some(mut a) = account::stored() else {
-            eprintln!("no saved sign-in");
-            return;
-        };
-        rt.block_on(async {
-            let http = reqwest::Client::new();
-            match account::servers(&http, &a.token).await {
-                Ok(list) => {
-                    // The saved machine id, else an exact name, else the only
-                    // server this token belongs to; anything ambiguous is refused.
-                    // The saved machine id, else the id the saved URL reports,
-                    // else the only server this token belongs to; never a name.
-                    let probed: Option<String> = async {
-                        let v: serde_json::Value =
-                            http.get(format!("{}/identity", a.url)).header("Accept", "application/json").send().await.ok()?.json().await.ok()?;
-                        v["MediaContainer"]["machineIdentifier"].as_str().map(String::from)
-                    }
-                    .await;
-                    let want = if a.server_id.is_empty() { probed } else { Some(a.server_id.clone()) };
-                    let by_token: Vec<_> = list.iter().filter(|s| s.token == a.token).collect();
-                    let pick = match want {
-                        Some(id) => list.iter().find(|s| s.id == id),
-                        None if by_token.len() == 1 => Some(by_token[0]),
-                        None => None,
-                    };
-                    match pick {
-                        Some(s) => {
-                            a.remember(s);
-                            match account::save(&a) {
-                                Ok(()) => println!("Saved {} addresses for {}.", a.connections.len(), a.server),
-                                Err(e) => eprintln!("couldn't save: {e:#}"),
-                            }
-                        }
-                        None => eprintln!("can't tell which server {} is (no saved id, name or unique token match)", a.url),
-                    }
-                }
-                Err(e) => eprintln!("servers: {e:#}"),
-            }
-        });
-        return;
-    }
-    startup_mark("runtime up");
-    let Some(acct) = account::load() else {
-        run_setup(rt);
-        return;
-    };
-    // One Crate at a time: a second launch raises the first and exits.
-    if !instance::acquire() {
-        instance::hand_off();
-        return;
-    }
     let (transport_tx, transport_rx) = mpsc::unbounded_channel::<Transport>();
     instance::listen(transport_tx.clone());
     // Offline files are scoped by the address the account was saved with,
     // not whichever one answers this session.
+    account::init_scope(&acct);
     let saved_url = acct.url.clone();
     startup_mark("account loaded");
     let acct = rt.block_on(account::ensure_reachable(acct));
@@ -3512,6 +3745,7 @@ fn main() {
     let (search_tx, search_rx) = mpsc::unbounded_channel::<SearchRequest>();
     let (hubs_tx, hubs_rx) = mpsc::unbounded_channel::<HubsRequest>();
     let (artist_tx, artist_rx) = mpsc::unbounded_channel::<ArtistRequest>();
+    let (library_tx, library_rx) = mpsc::unbounded_channel::<()>();
     let mpris_tx = mpris::start(transport_tx);
     // MPRIS starts at 1.0; tell it the saved level.
     let _ = mpris_tx.send(MprisUpdate::Volume(theme::saved_volume() as f64));
@@ -3520,7 +3754,7 @@ fn main() {
     std::thread::Builder::new()
         .name("tokio".into())
         .spawn(move || {
-            rt.block_on(plex::run(client, section, albums_tx, art_rx_req, art_res_tx, tracks_rx, search_rx, hubs_rx, artist_rx));
+            rt.block_on(plex::run(client, section, albums_tx, art_rx_req, art_res_tx, tracks_rx, search_rx, hubs_rx, artist_rx, library_rx));
         })
         .unwrap();
 
@@ -3574,7 +3808,7 @@ fn main() {
             move |window, cx| {
                 startup_mark("window created");
                 let view = cx.new(|cx| {
-                    let mut c = Crate::new(window, cx, art_tx, art_rx, albums_rx, tracks_tx, plex_creds, transport_rx, mpris_tx, search_tx, hubs_tx, artist_tx);
+                    let mut c = Crate::new(window, cx, art_tx, art_rx, albums_rx, tracks_tx, plex_creds, transport_rx, mpris_tx, search_tx, hubs_tx, artist_tx, library_tx);
                     startup_mark("app state built");
                     c.check_saved_output(cx);
                     c.load_home(cx);
@@ -3646,3 +3880,34 @@ mod transcode_tests {
     }
 }
 
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn failed_clicks_restore_the_last_acknowledged_rating() {
+        let mut pending = PendingRating { latest: None, remaining: 4, album: false };
+        assert_eq!(pending.resolve(Some(8), false), None);
+        assert_eq!(pending.resolve(Some(6), true), Some(Some(6.0)));
+        assert_eq!(pending.resolve(None, false), None);
+        assert_eq!(pending.resolve(None, true), Some(None));
+        assert_eq!(pending.remaining, 0);
+    }
+
+    #[test]
+    fn artwork_backoff_is_bounded() {
+        assert!(art_retry_delay(1).unwrap() < art_retry_delay(2).unwrap());
+        assert_eq!(art_retry_delay(3), None);
+    }
+
+    #[test]
+    fn pause_and_stop_cancel_deferred_starts_even_without_a_queue() {
+        for playing in [false, true] {
+            assert!(cancels_play(Transport::Pause, playing));
+            assert!(cancels_play(Transport::Stop, playing));
+            assert_eq!(cancels_play(Transport::PlayPause, playing), playing);
+            assert!(!cancels_play(Transport::SetVolume(0.5), playing));
+        }
+    }
+}

@@ -443,6 +443,13 @@ impl Crate {
             .flex()
             .flex_col()
             .child(header)
+            .when(info.is_none() && self.artist_failed, |d| {
+                let retry_key = key.to_owned();
+                d.child(div().px(px(PAD_X)).py(px(10.0)).flex().items_center().gap(px(12.0))
+                    .text_color(rgb(t.text2)).child("Couldn't load artist details")
+                    .child(div().id("retry-artist").cursor_pointer().text_color(rgb(t.accent)).child("Retry")
+                        .on_click(cx.listener(move |this, _, _, cx| this.load_artist_info(retry_key.clone(), cx)))))
+            })
             .child(actions)
             .child(div().px(px(PAD_X)).pb(px(40.0)).flex().gap(px(40.0)).child(left).child(aside))
             .into_any_element()
