@@ -11,13 +11,13 @@ fn white(a: f32) -> Hsla {
 
 impl Crate {
     pub(crate) fn tile_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(n) = self.now.as_ref() else { return div().into_any_element() };
+        let Some(n) = self.playback.now.as_ref() else { return div().into_any_element() };
         let tr = &n.tracks[n.idx];
         let detail = self.track_detail.get(&tr.rating_key).cloned().flatten();
         let blur = self.album_detail.get(&tr.album_key).cloned().flatten().and_then(|d| d.blur);
         let top = blur.map(|b| mix(mix(b[0], b[1], 0.5), t.base, 0.4)).unwrap_or(mix(t.base, t.discovery, 0.25));
         let paused = n.paused || n.finished;
-        let side = (self.content_w + 2.0 * crate::PAD_X - 80.0).clamp(160.0, 420.0);
+        let side = (self.ui.content_w + 2.0 * crate::PAD_X - 80.0).clamp(160.0, 420.0);
 
         let cover = match self.art.get(&tr.thumb).cloned() {
             Some(i) => img(i).size(px(side)).rounded(px(10.0)).object_fit(ObjectFit::Cover).into_any_element(),
@@ -179,7 +179,7 @@ impl Crate {
 
     /// Bottom nav for the compact layout: Playing, Home, Search, Library.
     pub(crate) fn compact_nav(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let playing = self.compact_playing && self.now.is_some();
+        let playing = self.ui.compact_playing && self.playback.now.is_some();
         let active = if playing {
             0
         } else {
@@ -200,7 +200,7 @@ impl Crate {
             .children(items.into_iter().enumerate().map(|(i, (label, ic))| {
                 let on = i == active;
                 // "Playing" with nothing playing has nothing to show.
-                let idle = i == 0 && self.now.is_none();
+                let idle = i == 0 && self.playback.now.is_none();
                 let c = if on { t.accent } else if idle { t.line } else { mix(t.text, t.base, 0.3) };
                 div()
                     .id(("cnav", i))
@@ -216,17 +216,17 @@ impl Crate {
                     .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(c)).child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         match i {
-                            0 if this.now.is_none() => {}
-                            0 => this.compact_playing = true,
+                            0 if this.playback.now.is_none() => {}
+                            0 => this.ui.compact_playing = true,
                             1 => {
-                                this.compact_playing = false;
+                                this.ui.compact_playing = false;
                                 if !matches!(this.view, View::Home) {
                                     this.go(View::Home);
                                 }
                             }
                             2 => return this.open_palette(window, cx),
                             _ => {
-                                this.compact_playing = false;
+                                this.ui.compact_playing = false;
                                 if !matches!(this.view, View::Library) {
                                     this.go(View::Library);
                                 }

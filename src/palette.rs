@@ -81,22 +81,23 @@ pub(crate) fn split_prefix(q: &str) -> (Option<char>, &str) {
 
 impl Crate {
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = true;
-        self.pal_sel = 0;
+        self.ui.palette = true;
+        self.ui.pal_sel = 0;
         self.focus_search(window, cx);
         cx.notify();
     }
 
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = false;
-        self.reset_search = true;
+        self.ui.palette = false;
+        self.results.change("");
+        self.ui.reset_search = true;
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// The selectable rows, in display order: top result first.
     pub(crate) fn palette_items(&self) -> Vec<(&'static str, Item)> {
-        let (prefix, rest) = split_prefix(&self.search_query);
+        let (prefix, rest) = split_prefix(&self.results.query);
         let rest = rest.to_lowercase();
         match prefix {
             Some('#') => {
@@ -115,15 +116,15 @@ impl Crate {
             }
             _ => {}
         }
-        let want = match if prefix == Some('@') { 1 } else { self.pal_scope } {
+        let want = match if prefix == Some('@') { 1 } else { self.ui.pal_scope } {
             1 => Some("artist"),
             2 => Some("album"),
             3 => Some("track"),
             _ => None,
         };
         let mut out: Vec<(&'static str, Item)> = Vec::new();
-        if self.pal_scope != 4 || prefix == Some('@') {
-            let hits: Vec<&SearchHit> = self.hits.iter().filter(|h| want.is_none_or(|w| h.kind == w)).collect();
+        if self.ui.pal_scope != 4 || prefix == Some('@') {
+            let hits: Vec<&SearchHit> = self.results.hits.iter().filter(|h| want.is_none_or(|w| h.kind == w)).collect();
             if let Some(top) = hits.first() {
                 out.push(("Top result", Item::Hit((*top).clone())));
             }
@@ -134,7 +135,7 @@ impl Crate {
                 }
             }
         }
-        if prefix.is_none() && (self.pal_scope == 0 || self.pal_scope == 4) {
+        if prefix.is_none() && (self.ui.pal_scope == 0 || self.ui.pal_scope == 4) {
             let q = rest.clone();
             if !q.is_empty()
                 && let Some(h) = &self.home
@@ -145,7 +146,7 @@ impl Crate {
             }
         }
         // Actions for the top artist or album.
-        if self.pal_scope == 0
+        if self.ui.pal_scope == 0
             && let Some((_, Item::Hit(top))) = out.first()
         {
             match top.kind.as_str() {
@@ -160,7 +161,7 @@ impl Crate {
     fn activate_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             Item::Hit(h) if h.kind == "album" => {
-                match self.albums.iter().position(|a| a.rating_key == h.rating_key) {
+                match self.catalog.albums.iter().position(|a| a.rating_key == h.rating_key) {
                     Some(ix) => self.play_album(ix, cx),
                     None => self.album_when_loaded(&h.rating_key, &h.title, true, cx),
                 }
@@ -181,7 +182,7 @@ impl Crate {
             }
             Item::Filter { kind, label, query } => {
                 self.close_palette(window, cx);
-                self.now_playing = false;
+                self.ui.now_playing = false;
                 self.add_filter(crate::library::LibFilter { kind, label, query }, cx);
             }
             Item::Command(c) => {
@@ -194,7 +195,7 @@ impl Crate {
     fn run_command(&mut self, c: PalCmd, window: &mut Window, cx: &mut Context<Self>) {
         // Commands that change the page close Now Playing so the change shows.
         if matches!(c, PalCmd::Nav(..) | PalCmd::Settings | PalCmd::SonicAdventure) {
-            self.now_playing = false;
+            self.ui.now_playing = false;
         }
         match c {
             PalCmd::Nav(id, _) => self.nav_to(id, window, cx),
@@ -202,11 +203,11 @@ impl Crate {
             PalCmd::Queue => self.open_queue(cx),
             PalCmd::Shuffle => {
                 self.toggle_shuffle(cx);
-                self.say(if self.shuffle { "Shuffle on" } else { "Shuffle off" });
+                self.say(if self.playback.shuffle { "Shuffle on" } else { "Shuffle off" });
             }
             PalCmd::Repeat => {
                 self.cycle_repeat(cx);
-                self.say(match self.repeat {
+                self.say(match self.playback.repeat {
                     crate::queue::Repeat::Off => "Repeat off",
                     crate::queue::Repeat::All => "Repeat all",
                     crate::queue::Repeat::One => "Repeat one",
@@ -217,7 +218,7 @@ impl Crate {
             PalCmd::ThemeCrate => self.set_theme_mode(crate::theme::Mode::Crate, cx),
             PalCmd::ThemeOmarchy => self.set_theme_mode(crate::theme::Mode::Omarchy, cx),
         }
-        if self.now.is_none() && matches!(c, PalCmd::NowPlaying | PalCmd::Queue) {
+        if self.playback.now.is_none() && matches!(c, PalCmd::NowPlaying | PalCmd::Queue) {
             self.say("Nothing is playing");
         }
         cx.notify();
@@ -228,7 +229,7 @@ impl Crate {
         match item {
             Item::Hit(h) if h.kind == "album" || h.kind == "track" => {
                 let album_key = if h.kind == "album" { h.rating_key.clone() } else { h.parent_key.clone() };
-                let Some(album) = self.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
+                let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
                 self.request_art(&album);
                 let (track, label) = (if h.kind == "track" { Some(h.rating_key.clone()) } else { None }, h.title.clone());
                 self.with_tracks(album, cx, move |this, _album, tracks, cx| {
@@ -267,7 +268,7 @@ impl Crate {
     /// Tab: radio from the selected artist/album (or the top result).
     pub(crate) fn palette_radio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.palette_items();
-        let pick = items.get(self.pal_sel).or(items.first()).map(|(_, i)| i.clone());
+        let pick = items.get(self.ui.pal_sel).or(items.first()).map(|(_, i)| i.clone());
         if let Some(Item::Hit(h)) = pick
             && (h.kind == "artist" || h.kind == "album")
         {
@@ -280,23 +281,23 @@ impl Crate {
         let n = items.len();
         match ev.keystroke.key.as_str() {
             "escape" => self.close_palette(window, cx),
-            "down" if n > 0 => self.pal_sel = (self.pal_sel + 1) % n,
-            "up" if n > 0 => self.pal_sel = (self.pal_sel + n - 1) % n,
+            "down" if n > 0 => self.ui.pal_sel = (self.ui.pal_sel + 1) % n,
+            "up" if n > 0 => self.ui.pal_sel = (self.ui.pal_sel + n - 1) % n,
             "enter" if ev.keystroke.modifiers.shift || ev.keystroke.modifiers.control => {
                 // Shift+Enter play next, Ctrl+Enter add to queue (canvas).
-                if let Some((_, it)) = items.into_iter().nth(self.pal_sel) {
+                if let Some((_, it)) = items.into_iter().nth(self.ui.pal_sel) {
                     self.queue_item(it, ev.keystroke.modifiers.shift, cx);
                     self.close_palette(window, cx);
                 }
             }
             "enter" => {
-                if let Some((_, it)) = items.into_iter().nth(self.pal_sel) {
+                if let Some((_, it)) = items.into_iter().nth(self.ui.pal_sel) {
                     self.activate_item(it, window, cx);
                 }
             }
             "right" => {
                 // Open the selected artist/album page.
-                if let Some((_, Item::Hit(h))) = items.get(self.pal_sel).cloned()
+                if let Some((_, Item::Hit(h))) = items.get(self.ui.pal_sel).cloned()
                     && h.kind != "track"
                 {
                     self.activate_hit(h, cx);
@@ -313,13 +314,13 @@ impl Crate {
 
     pub(crate) fn palette_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let items = self.palette_items();
-        let sel = self.pal_sel.min(items.len().saturating_sub(1));
+        let sel = self.ui.pal_sel.min(items.len().saturating_sub(1));
         let scopes = div().flex().gap(px(6.0)).children(SCOPES.iter().enumerate().map(|(i, s)| {
             // A typed `@` shows as the Artists scope.
-            let on = match split_prefix(&self.search_query).0 {
+            let on = match split_prefix(&self.results.query).0 {
                 Some('@') => i == 1,
                 Some(_) => false,
-                None => i == self.pal_scope,
+                None => i == self.ui.pal_scope,
             };
             div()
                 .id(("scope", i))
@@ -335,8 +336,8 @@ impl Crate {
                 .cursor_pointer()
                 .child(*s)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pal_scope = i;
-                    this.pal_sel = 0;
+                    this.ui.pal_scope = i;
+                    this.ui.pal_sel = 0;
                     cx.notify();
                 }))
         }));
@@ -355,12 +356,12 @@ impl Crate {
         let mut body = div().id("pal-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px(px(8.0)).pt(px(10.0)).pb(px(6.0));
         let mut last = "";
         if items.is_empty() {
-            let msg = match split_prefix(&self.search_query) {
+            let msg = match split_prefix(&self.results.query) {
                 (_, "") => "Type to search artists, albums, tracks and playlists (@ artists, # genres, > commands)",
                 (Some('#'), _) if self.home.is_none() => "Loading genres…",
                 (Some('#'), _) => "No genre, mood or decade matches",
                 (Some('>'), _) => "No command matches",
-                _ if self.search_done == self.search_gen => "No results",
+                _ if !self.results.pending => "No results",
                 _ => "Searching…",
             };
             body = body.child(div().px(px(12.0)).py(px(16.0)).text_size(px(14.0)).text_color(rgb(t.muted)).child(msg));

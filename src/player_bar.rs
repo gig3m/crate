@@ -14,7 +14,7 @@ fn khz(r: u32) -> String {
 
 impl Crate {
     pub(crate) fn player_bar(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let now = self.now.as_ref();
+        let now = self.playback.now.as_ref();
         let track = now.map(|n| &n.tracks[n.idx]);
         let len_ms = track.map(|tr| tr.duration_ms).unwrap_or(0);
         let elapsed = now.map(|n| n.elapsed_ms).unwrap_or(0);
@@ -41,7 +41,7 @@ impl Crate {
             .gap(px(14.0))
             .when(now.is_some(), |d| {
                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                    this.now_playing = true;
+                    this.ui.now_playing = true;
                     cx.notify();
                 }))
             })
@@ -90,7 +90,7 @@ impl Crate {
             .items_center()
             .gap(px(18.0))
             .child(
-                icon_btn("shuffle", "shuffle", 17.0, if self.shuffle { t.accent } else { t.text2 }, None, cx)
+                icon_btn("shuffle", "shuffle", 17.0, if self.playback.shuffle { t.accent } else { t.text2 }, None, cx)
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.raised)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
@@ -99,12 +99,12 @@ impl Crate {
             .child(play)
             .child(icon_btn("next", "next", 20.0, t.text, Some(Transport::Next), cx))
             .child({
-                let on = self.repeat != crate::queue::Repeat::Off;
+                let on = self.playback.repeat != crate::queue::Repeat::Off;
                 icon_btn("repeat", "repeat", 17.0, if on { t.accent } else { t.text2 }, None, cx)
                     .relative()
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.raised)))
-                    .when(self.repeat == crate::queue::Repeat::One, |d| {
+                    .when(self.playback.repeat == crate::queue::Repeat::One, |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -208,7 +208,7 @@ impl Crate {
                     .on_click(cx.listener(|this, _, _, cx| this.open_queue(cx))),
             )
             .child(
-                icon_btn("device", "device", 17.0, if self.target.is_some() { t.accent } else { t.text2 }, None, cx)
+                icon_btn("device", "device", 17.0, if self.playback.target.is_some() { t.accent } else { t.text2 }, None, cx)
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.raised)))
                     .on_click(cx.listener(|this, _, _, cx| this.open_output_settings(cx))),
@@ -223,13 +223,13 @@ impl Crate {
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.raised)))
-                    .child(icons::icon(if self.volume == 0.0 { "volume-off" } else { "volume" }, 17.0, t.text2))
+                    .child(icons::icon(if self.playback.volume == 0.0 { "volume-off" } else { "volume" }, 17.0, t.text2))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
             )
             .child({
                 // 20 click targets across the bar; scroll nudges by 5%.
                 const STEPS: usize = 20;
-                let v = self.volume;
+                let v = self.playback.volume;
                 div()
                     .id("volume")
                     .w(px(84.0))
@@ -241,11 +241,11 @@ impl Crate {
                         // One 5% step per ~40 px of scroll (a mouse notch is 20 px
                         // here; trackpads send many tiny deltas).
                         let dy: f32 = ev.delta.pixel_delta(px(40.0)).y.into();
-                        this.volume_scroll += dy;
-                        let steps = (this.volume_scroll / 40.0).trunc();
+                        this.playback.volume_scroll += dy;
+                        let steps = (this.playback.volume_scroll / 40.0).trunc();
                         if steps != 0.0 {
-                            this.volume_scroll -= steps * 40.0;
-                            this.set_volume(this.volume + 0.05 * steps, cx);
+                            this.playback.volume_scroll -= steps * 40.0;
+                            this.set_volume(this.playback.volume + 0.05 * steps, cx);
                         }
                     }))
                     .child(

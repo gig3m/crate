@@ -75,13 +75,13 @@ impl Crate {
             && !same_filters(q, &self.filter_query())
         {
             self.naming = None;
-            self.refocus = true;
+            self.ui.refocus = true;
         }
         self.lib_gen += 1;
         self.scroll = gpui::UniformListScrollHandle::new();
-        self.cursor = None;
+        self.ui.cursor = None;
         if self.lib_sort == LibSort::Added && self.lib_filters.is_empty() {
-            self.lib_view = None;
+            self.catalog.order = None;
             cx.notify();
             return;
         }
@@ -98,11 +98,11 @@ impl Crate {
                     match res {
                         Ok(keys) => {
                             let pos: std::collections::HashMap<&str, usize> =
-                                this.albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
+                                this.catalog.albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
                             let view = keys.iter().filter_map(|k| pos.get(k.as_str()).copied()).collect();
-                            this.lib_view = Some(view);
+                            this.catalog.order = Some(view);
                             // The order changed under the cursor.
-                            this.cursor = None;
+                            this.ui.cursor = None;
                         }
                         Err(e) => this.status = format!("Library: {e:#}").into(),
                     }
@@ -119,7 +119,7 @@ impl Crate {
         self.lib_filters.retain(|x| x.kind != f.kind);
         self.lib_filters.push(f);
         // What's on screen changes: start a fresh selection.
-        self.selection.clear();
+        self.ui.selection.clear();
         self.refresh_library(cx);
         if !matches!(self.view, crate::View::Library) {
             self.go(crate::View::Library);
@@ -151,7 +151,7 @@ impl Crate {
                     menu = menu.item(PopupMenuItem::new(s.label()).checked(s == sort).on_click(move |_, _, cx| {
                         this.update(cx, |this, cx| {
                             this.lib_sort = s;
-                            this.selection.clear();
+                            this.ui.selection.clear();
                             this.refresh_library(cx);
                         })
                         .ok();
@@ -221,16 +221,16 @@ impl Crate {
                             .child(icons::icon("close", 12.0, t.muted))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.lib_filters.retain(|x| x.kind != kind);
-                                this.selection.clear();
+                                this.ui.selection.clear();
                                 this.refresh_library(cx);
                             })),
                     )
             })
             .collect();
 
-        let count = match &self.lib_view {
-            Some(v) if !self.lib_filters.is_empty() => format!("{} of {} match", thousands(v.len()), thousands(self.albums.len())),
-            _ => format!("{} albums", thousands(self.albums.len())),
+        let count = match &self.catalog.order {
+            Some(v) if !self.lib_filters.is_empty() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums.len())),
+            _ => format!("{} albums", thousands(self.catalog.albums.len())),
         };
         div()
             .px(px(PAD_X))
@@ -309,12 +309,12 @@ impl Crate {
             LibSort::Title => false,
             _ => return None,
         };
-        let order: Vec<usize> = match &self.lib_view {
+        let order: Vec<usize> = match &self.catalog.order {
             Some(v) => v.clone(),
-            None => (0..self.albums.len()).collect(),
+            None => (0..self.catalog.albums.len()).collect(),
         };
         let bucket = |ix: usize| -> char {
-            let Some(a) = self.albums.get(ix) else { return '#' };
+            let Some(a) = self.catalog.albums.get(ix) else { return '#' };
             let s = if by_artist { &a.artist } else { &a.title };
             let c = s.trim_start_matches("The ").chars().next().unwrap_or('#').to_ascii_uppercase();
             if c.is_ascii_alphabetic() { c } else { '#' }
@@ -384,8 +384,8 @@ impl Crate {
                     .cursor_pointer()
                     .child({
                         let kept = self.offline.index.get(&a.rating_key).is_some_and(|k| k.complete);
-                        let selected = self.selection.contains(&a.rating_key);
-                        let at_cursor = self.cursor == Some(cell);
+                        let selected = self.ui.selection.contains(&a.rating_key);
+                        let at_cursor = self.ui.cursor == Some(cell);
                         div()
                             .relative()
                             .child(cover)
@@ -456,7 +456,7 @@ impl Crate {
             cx,
             (!k.is_empty()).then_some(move |this: &mut Self, ev: &gpui::ClickEvent, cx: &mut Context<Self>| {
                 let m = ev.modifiers();
-                if m.control || m.platform || !this.selection.is_empty() {
+                if m.control || m.platform || !this.ui.selection.is_empty() {
                     this.album_click(ix, &album, ev, cx);
                 } else {
                     this.open_artist_link(k.clone(), n.clone(), cx);
@@ -468,11 +468,11 @@ impl Crate {
     /// Ctrl+click selects; once something is selected, a plain click does too.
     fn album_click(&mut self, ix: usize, key: &str, ev: &gpui::ClickEvent, cx: &mut Context<Self>) {
         let m = ev.modifiers();
-        if m.control || m.platform || !self.selection.is_empty() {
-            if let Some(p) = self.selection.iter().position(|k| k == key) {
-                self.selection.remove(p);
+        if m.control || m.platform || !self.ui.selection.is_empty() {
+            if let Some(p) = self.ui.selection.iter().position(|k| k == key) {
+                self.ui.selection.remove(p);
             } else {
-                self.selection.push(key.to_string());
+                self.ui.selection.push(key.to_string());
             }
             cx.notify();
         } else {
@@ -486,8 +486,8 @@ impl Crate {
         let ix = self.cell_album(cell);
         let Some(a) = self.album(ix).cloned() else { return div().id(("lrow", cell)).h(px(LIST_ROW_H)).into_any_element() };
         self.request_thumb(&a.thumb.clone());
-        let selected = self.selection.contains(&a.rating_key);
-        let at_cursor = self.cursor == Some(cell);
+        let selected = self.ui.selection.contains(&a.rating_key);
+        let at_cursor = self.ui.cursor == Some(cell);
         let kept = self.offline.index.get(&a.rating_key).is_some_and(|k| k.complete);
         let key = a.rating_key.clone();
         let row = div()
@@ -516,7 +516,7 @@ impl Crate {
 
     /// The floating bar for a multi-selection (canvas).
     pub(crate) fn selection_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if self.selection.is_empty() {
+        if self.ui.selection.is_empty() {
             return None;
         }
         let btn = |id: &'static str, label: &'static str, primary: bool| {
@@ -552,7 +552,7 @@ impl Crate {
             menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {
                 t2.update(cx, |this, cx| {
                     let name = this.selection_playlist_name();
-                    let keys = this.selection.clone();
+                    let keys = this.ui.selection.clone();
                     this.start_naming(crate::playlist_add::NameFor::Albums(keys), name, window, cx);
                 })
                 .ok();
@@ -592,7 +592,7 @@ impl Crate {
                         .border_1()
                         .border_color(rgb(t.line))
                         .shadow_2xl()
-                        .child(div().mr(px(8.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).child(format!("{} selected", self.selection.len())))
+                        .child(div().mr(px(8.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).child(format!("{} selected", self.ui.selection.len())))
                         .child(btn("sel-play", "Play", true).on_click(cx.listener(|this, _, _, cx| this.play_selection(false, cx))))
                         .child(btn("sel-shuffle", "Shuffle", false).on_click(cx.listener(|this, _, _, cx| this.play_selection(true, cx))))
                         .child(add)
@@ -608,7 +608,7 @@ impl Crate {
                                 .cursor_pointer()
                                 .child("Esc")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selection.clear();
+                                    this.ui.selection.clear();
                                     cx.notify();
                                 })),
                         ),
@@ -624,7 +624,7 @@ impl Crate {
 
     /// The selected albums, in the order they were picked.
     fn selected_albums(&self) -> Vec<crate::plex::Album> {
-        self.selection.iter().filter_map(|k| self.albums.iter().find(|a| &a.rating_key == k).cloned()).collect()
+        self.ui.selection.iter().filter_map(|k| self.catalog.albums.iter().find(|a| &a.rating_key == k).cloned()).collect()
     }
 
     pub(crate) fn play_selection(&mut self, shuffle: bool, cx: &mut Context<Self>) {
@@ -632,8 +632,8 @@ impl Crate {
         if albums.is_empty() {
             return;
         }
-        self.play_intent += 1;
-        let intent = self.play_intent;
+        self.playback.play_intent += 1;
+        let intent = self.playback.play_intent;
         let keys: Vec<String> = albums.iter().map(|a| a.rating_key.clone()).collect();
         let name = if albums.len() == 1 { albums[0].title.clone() } else { format!("{} albums", albums.len()) };
         self.status = format!("Loading {name}…").into();
@@ -654,12 +654,12 @@ impl Crate {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             this.update(cx, |this, cx| match res {
-                _ if this.play_intent != intent => {}
+                _ if this.playback.play_intent != intent => {}
                 Ok(Ok((mut tracks, failed))) if !tracks.is_empty() => {
                     if shuffle {
                         crate::shuffle(&mut tracks);
                     }
-                    this.selection.clear();
+                    this.ui.selection.clear();
                     this.start_queue(name, None, tracks, 0, cx);
                     if failed > 0 {
                         this.status = format!("Skipped {failed} album(s) that couldn't be loaded").into();
@@ -685,7 +685,7 @@ impl Crate {
     /// tracks channel), so opening an album isn't stuck behind a big batch.
     fn keep_selection_offline(&mut self, cx: &mut Context<Self>) {
         let albums: Vec<crate::plex::Album> = self.selected_albums().into_iter().filter(|a| self.offline.index.get(&a.rating_key).is_none()).collect();
-        self.selection.clear();
+        self.ui.selection.clear();
         if albums.is_empty() {
             cx.notify();
             return;
@@ -735,7 +735,7 @@ impl Crate {
             self.rate_on_server(album.rating_key, Some(stars * 2), true, cx);
         }
         self.status = format!("Rating {n} album{} {}", if n == 1 { "" } else { "s" }, "★".repeat(stars as usize)).into();
-        self.selection.clear();
+        self.ui.selection.clear();
         cx.notify();
     }
 }

@@ -32,8 +32,8 @@ impl Crate {
             return;
         }
         // The bar lives on the page: get Now Playing / the tile out of the way.
-        self.now_playing = false;
-        self.compact_playing = false;
+        self.ui.now_playing = false;
+        self.ui.compact_playing = false;
         let input = cx.new(|cx| InputState::new(window, cx).default_value(default));
         cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = ev {
@@ -51,7 +51,7 @@ impl Crate {
 
     pub(crate) fn cancel_naming(&mut self, cx: &mut Context<Self>) {
         self.naming = None;
-        self.refocus = true;
+        self.ui.refocus = true;
         cx.notify();
     }
 
@@ -66,7 +66,7 @@ impl Crate {
             return;
         }
         let Some(n) = self.naming.take() else { return };
-        self.refocus = true;
+        self.ui.refocus = true;
         self.playlist_busy = true;
         let section = crate::section();
         let smart = matches!(n.what, NameFor::Smart(_));
@@ -99,8 +99,8 @@ impl Crate {
                     Ok(Ok((_, n))) => {
                         // Done with the selection (kept on failure, to retry),
                         // unless it has changed since.
-                        if albums.as_ref().is_some_and(|k| *k == this.selection) {
-                            this.selection.clear();
+                        if albums.as_ref().is_some_and(|k| *k == this.ui.selection) {
+                            this.ui.selection.clear();
                         }
                         let kind = if smart { "Smart playlist" } else { "Playlist" };
                         this.say(format!("{kind} \u{201c}{title}\u{201d} created · {n} track{}", if n == 1 { "" } else { "s" }));
@@ -129,7 +129,7 @@ impl Crate {
             self.say("Still saving the last playlist…");
             return;
         }
-        let keys = std::mem::take(&mut self.selection);
+        let keys = std::mem::take(&mut self.ui.selection);
         self.add_items_to_playlist(keys, playlist, title, cx);
     }
 
@@ -226,7 +226,7 @@ impl Crate {
                 }
                 if let Some(h) = this.home.as_mut() {
                     h.playlists = lists;
-                    this.playlists_gen += 1;
+                    this.refresh.playlists_changed();
                 }
                 cx.notify();
             })
@@ -242,8 +242,8 @@ impl Crate {
 
     /// Default name for a playlist of the selected albums.
     pub(crate) fn selection_playlist_name(&self) -> String {
-        let first = self.selection.first().and_then(|k| self.albums.iter().find(|a| &a.rating_key == k)).map(|a| a.title.clone()).unwrap_or_default();
-        match self.selection.len() {
+        let first = self.ui.selection.first().and_then(|k| self.catalog.albums.iter().find(|a| &a.rating_key == k)).map(|a| a.title.clone()).unwrap_or_default();
+        match self.ui.selection.len() {
             0 | 1 => first,
             n => format!("{first} + {} more", n - 1),
         }

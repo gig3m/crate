@@ -15,13 +15,13 @@ impl Crate {
     /// and tracks but none for albums (an empty queue), so an album seeds
     /// from its first track.
     pub(crate) fn play_radio(&mut self, key: &str, title: String, cx: &mut Context<Self>) {
-        if let Some(album) = self.albums.iter().find(|a| a.rating_key == key).cloned() {
-            self.play_intent += 1;
-            let intent = self.play_intent;
+        if let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == key).cloned() {
+            self.playback.play_intent += 1;
+            let intent = self.playback.play_intent;
             self.status = format!("Starting {title}…").into();
             cx.notify();
             self.with_tracks(album, cx, move |this, _album, tracks, cx| {
-                if this.play_intent != intent {
+                if this.playback.play_intent != intent {
                     return;
                 }
                 match tracks.first() {
@@ -38,14 +38,14 @@ impl Crate {
             return;
         }
         // An artist's radio shares its page with Home's mix for that artist.
-        let id = if self.albums.iter().any(|a| a.artist_key == key) { format!("artist:{key}") } else { format!("radio:{key}") };
+        let id = if self.catalog.albums.iter().any(|a| a.artist_key == key) { format!("artist:{key}") } else { format!("radio:{key}") };
         self.play_mix(id, title, String::new(), crate::mix::MixSource::Radio(key.to_string()), cx);
     }
 
     pub(crate) fn artist_view(&self, key: &str, name: &str, info: Option<&ArtistInfo>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let name = if name.is_empty() { info.map(|i| i.title.clone()).unwrap_or_default() } else { name.to_string() };
         let mut albums: Vec<(usize, Album)> =
-            self.albums.iter().enumerate().filter(|(_, a)| a.artist_key == key).map(|(i, a)| (i, a.clone())).collect();
+            self.catalog.albums.iter().enumerate().filter(|(_, a)| a.artist_key == key).map(|(i, a)| (i, a.clone())).collect();
         albums.sort_by(|a, b| b.1.year.cmp(&a.1.year));
 
         // Header: two-layer ambient field from the photo's UltraBlur colors.
@@ -200,7 +200,7 @@ impl Crate {
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text_strong)).truncate().child(tr.title.clone()))
                             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child({
                                 let k = album_key.clone();
-                                let known = self.albums.iter().any(|a| a.rating_key == k);
+                                let known = self.catalog.albums.iter().any(|a| a.rating_key == k);
                                 Self::link_text("al", album_title.clone(), cx, known.then_some(move |this: &mut Self, _: &gpui::ClickEvent, cx: &mut Context<Self>| this.open_album_key(&k, cx)))
                             })),
                     )
@@ -219,7 +219,7 @@ impl Crate {
             .collect();
 
         // Albums: five columns at the canvas width.
-        let main_w = (self.content_w - 340.0 - 40.0).max(400.0);
+        let main_w = (self.ui.content_w - 340.0 - 40.0).max(400.0);
         let cols = ((main_w + 20.0) / (150.0 + 20.0)).floor().clamp(2.0, 5.0) as usize;
         let card_w = ((main_w - 20.0 * (cols as f32 - 1.0)) / cols as f32).floor();
         // Discography tabs (canvas): Albums / Singles & EPs / Live, from the
@@ -327,7 +327,7 @@ impl Crate {
             .map(|i| {
                 i.similar
                     .iter()
-                    .filter_map(|s| self.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| (a.artist_key.clone(), a.artist.clone())))
+                    .filter_map(|s| self.catalog.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| (a.artist_key.clone(), a.artist.clone())))
                     .take(6)
                     .collect()
             })
@@ -361,7 +361,7 @@ impl Crate {
         let appears: Vec<(usize, Album)> = self
             .appears_on
             .get(key)
-            .map(|v| v.iter().filter_map(|k| self.albums.iter().position(|a| a.rating_key == *k).map(|ix| (ix, self.albums[ix].clone()))).take(6).collect())
+            .map(|v| v.iter().filter_map(|k| self.catalog.albums.iter().position(|a| a.rating_key == *k).map(|ix| (ix, self.catalog.albums[ix].clone()))).take(6).collect())
             .unwrap_or_default();
         let aside = div()
             .w(px(340.0))
@@ -490,7 +490,7 @@ impl Crate {
     /// Covers for an artist's Appears on albums (when they or the album list arrive).
     pub(crate) fn request_appears_art(&mut self, key: &str) {
         let thumbs: Vec<String> =
-            self.appears_on.get(key).map(|v| v.iter().filter_map(|k| self.albums.iter().find(|a| a.rating_key == *k)).take(6).map(|a| a.thumb.clone()).collect()).unwrap_or_default();
+            self.appears_on.get(key).map(|v| v.iter().filter_map(|k| self.catalog.albums.iter().find(|a| a.rating_key == *k)).take(6).map(|a| a.thumb.clone()).collect()).unwrap_or_default();
         for th in thumbs {
             self.request_thumb(&th);
         }
@@ -498,15 +498,15 @@ impl Crate {
 
     /// Shuffle everything by the artist.
     pub(crate) fn shuffle_artist(&mut self, key: String, name: String, cx: &mut Context<Self>) {
-        self.play_intent += 1;
-        let intent = self.play_intent;
+        self.playback.play_intent += 1;
+        let intent = self.playback.play_intent;
         self.say(format!("Shuffling {name}…"));
         let section = crate::section();
         let rx = crate::plex_call(move |c| async move { c.artist_tracks(&section, &key).await });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             this.update(cx, |this, cx| {
-                if this.play_intent != intent {
+                if this.playback.play_intent != intent {
                     return;
                 }
                 match res {
@@ -547,7 +547,7 @@ impl Crate {
         let keys: Vec<String> = info
             .similar
             .iter()
-            .filter_map(|s| self.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| a.artist_key.clone()))
+            .filter_map(|s| self.catalog.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| a.artist_key.clone()))
             .take(6)
             .collect();
         for k in keys {

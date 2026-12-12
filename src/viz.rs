@@ -354,7 +354,7 @@ impl Crate {
     /// the last 500 ms, longer than the 250 ms poll that redraws the app.)
     pub(crate) fn viz_animating(&self) -> bool {
         let v = self.viz.borrow();
-        let playing = self.engine.is_some() && self.now.as_ref().is_some_and(|n| !n.paused && !n.finished);
+        let playing = self.playback.engine.is_some() && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished);
         v.style.live() && v.drawn.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) && (playing || !v.at_rest())
     }
 
@@ -365,7 +365,7 @@ impl Crate {
                 cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
                 let alive = this
                     .update(cx, |this, cx| {
-                        if this.viz_animating() && !this.palette {
+                        if this.viz_animating() && !this.ui.palette {
                             // Bars on the layer: only it repaints (the app is
                             // cached beneath it). A live bar drawn in the app
                             // (the compact tile): the app repaints. Under the
@@ -397,18 +397,18 @@ impl Crate {
         // above its dimmed backdrop. The bar stays in place, still.)
         // Not under the palette (the layer would sit above its dimmed
         // backdrop) or in the compact tile (which can clip the bar).
-        let layered = v.style.live() && self.viz_layer.is_some() && !self.palette && !self.compact;
+        let layered = v.style.live() && self.viz_layer.is_some() && !self.ui.palette && !self.ui.compact;
         if layered {
             // The layer above draws the moving bars here, at this bar's
             // bounds; this element keeps the progress line and the input.
-            v.stats = self.engine.as_ref().map(|e| e.stats.clone());
+            v.stats = self.playback.engine.as_ref().map(|e| e.stats.clone());
             v.theme = Some(self.theme.clone());
             if !v.live_bars.iter().any(|(b, _)| *b == id) {
                 v.live_bars.push((id, height));
             }
-        } else if v.style.live() && !self.palette {
+        } else if v.style.live() && !self.ui.palette {
             // (Under the palette the bar holds still, dimmed with the rest.)
-            v.sample(self.engine.as_ref().map(|e| &e.stats.scope));
+            v.sample(self.playback.engine.as_ref().map(|e| &e.stats.scope));
         }
         // A drag shows on the bar it started on.
         let shown = v.drag.filter(|_| v.press.is_some_and(|(p, _)| p == id)).unwrap_or(frac);

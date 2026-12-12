@@ -280,7 +280,7 @@ impl Crate {
     /// At launch: say so when the saved output isn't connected (PipeWire
     /// then plays to the system default until it's back).
     pub(crate) fn check_saved_output(&mut self, cx: &mut Context<Self>) {
-        let Some(want) = self.target.clone() else { return };
+        let Some(want) = self.playback.target.clone() else { return };
         let task = cx.background_spawn(async { read_audio_info() });
         cx.spawn(async move |this, cx| {
             let Ok(info) = task.await else { return };
@@ -345,13 +345,13 @@ impl Crate {
         if let Err(e) = crate::theme::save_output(name.as_deref()) {
             eprintln!("[settings] couldn't save output choice: {e}");
         }
-        self.target = name;
-        if let Some(n) = self.now.as_ref()
+        self.playback.target = name;
+        if let Some(n) = self.playback.now.as_ref()
             && !n.finished
-            && self.engine.is_some()
+            && self.playback.engine.is_some()
         {
             let (idx, ms, paused) = (n.idx, n.elapsed_ms, n.paused);
-            self.start_paused = paused;
+            self.playback.start_paused = paused;
             self.play_from(idx, ms, cx);
         }
         cx.notify();
@@ -394,7 +394,7 @@ impl Crate {
                     )
                 })
         });
-        let current = self.target.clone().unwrap_or_else(|| info.default_sink.clone());
+        let current = self.playback.target.clone().unwrap_or_else(|| info.default_sink.clone());
         let mut rows: Vec<(Option<String>, String, String)> = vec![(None, "System default".into(), info.default_sink.clone())];
         rows.extend(info.sinks.iter().map(|(n, d)| (Some(n.clone()), d.clone(), n.clone())));
         let devices: Vec<_> = rows
@@ -402,8 +402,8 @@ impl Crate {
             .enumerate()
             .map(|(i, (target, title, sub))| {
                 let on = match &target {
-                    None => self.target.is_none(),
-                    Some(n) => self.target.as_deref() == Some(n.as_str()),
+                    None => self.playback.target.is_none(),
+                    Some(n) => self.playback.target.as_deref() == Some(n.as_str()),
                 };
                 div()
                     .id(("dev", i))
@@ -447,7 +447,7 @@ impl Crate {
         // Bit-perfect status of the graph.
         let rates = info.allowed_rates.trim().to_string();
         let only_one = rates.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).count() <= 1;
-        let now_line = self.now.as_ref().and_then(|n| {
+        let now_line = self.playback.now.as_ref().and_then(|n| {
             let &(rate, _) = n.formats.get(&n.idx)?;
             Some(if n.graph_rate == rate {
                 (format!("Now playing at {} Hz: native, no resampling.", rate), t.healthy)
@@ -533,7 +533,7 @@ impl Crate {
                 crate::theme::Leveling::Smart => "Smart: album gain when you play an album in order, track gain on shuffle and radio. Changes the samples.",
             }))
             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).child("Applies from the next track. Never boosts past a track's peak."));
-        let fade = self.fade_secs;
+        let fade = self.playback.fade_secs;
         let fade_segs = crate::theme::FADES.into_iter().map(|secs| {
             let on = secs == fade;
             div()
@@ -558,7 +558,7 @@ impl Crate {
             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).child(
                 "Crossfades only between tracks from different albums. Gapless inside albums is never broken. Needs both tracks at the same sample rate; otherwise they play back to back.",
             ));
-        let kbps = self.remote_kbps;
+        let kbps = self.playback.remote_kbps;
         let remote = crate::REMOTE.get().copied().unwrap_or(false);
         let q_segs = crate::theme::REMOTE_QUALITIES.into_iter().map(|q| {
             let on = q == kbps;

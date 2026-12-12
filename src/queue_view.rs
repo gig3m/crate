@@ -75,11 +75,11 @@ fn entries(idx: usize, len: usize) -> Vec<Entry> {
 impl Crate {
     /// Open the queue page, scrolled to what's playing.
     pub(crate) fn open_queue(&mut self, cx: &mut Context<Self>) {
-        self.now_playing = false;
+        self.ui.now_playing = false;
         if !matches!(self.view, View::Soon("queue")) {
             self.go(View::Soon("queue"));
         }
-        if let Some(n) = self.now.as_ref() {
+        if let Some(n) = self.playback.now.as_ref() {
             let at = entries(n.idx, n.tracks.len()).iter().position(|e| matches!(e, Entry::Track(i) if *i == n.idx)).unwrap_or(0);
             self.queue_scroll.scroll_to_item(at.saturating_sub(2), gpui::ScrollStrategy::Top);
         }
@@ -98,7 +98,7 @@ impl Crate {
                 .child(div().text_size(px(30.0)).font_weight(FontWeight::BOLD).text_color(rgb(t.text_strong)).child("Queue"))
                 .child(div().font_family(MONO).text_size(px(13.0)).text_color(rgb(t.muted)).child(sub))
         };
-        let Some(n) = self.now.as_ref() else {
+        let Some(n) = self.playback.now.as_ref() else {
             return div().flex().flex_col().child(title("nothing playing".into())).into_any_element();
         };
         let left: u64 = n.tracks.iter().skip(n.idx + 1).map(|t| t.duration_ms).sum::<u64>() + n.tracks.get(n.idx).map(|t| t.duration_ms.saturating_sub(n.elapsed_ms)).unwrap_or(0);
@@ -121,8 +121,8 @@ impl Crate {
                 .hover(|d| d.bg(rgb(t.raised)))
                 .child(label)
         };
-        let after_track = self.stop_after == Some(n.idx) && !self.stop_after_album;
-        let after_album = self.stop_after.is_some() && self.stop_after_album;
+        let after_track = self.playback.stop_after == Some(n.idx) && !self.playback.stop_after_album;
+        let after_album = self.playback.stop_after.is_some() && self.playback.stop_after_album;
         let save_title = n.context.clone();
         let actions = div()
             .px(px(PAD_X))
@@ -136,7 +136,7 @@ impl Crate {
             .child(div().flex_1())
             .when(upcoming > 0, |d| d.child(pill("q-clear", "Clear upcoming".into(), false).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx)))))
             .child(pill("q-save", "Save as playlist".into(), false).on_click(cx.listener(move |this, _, window, cx| {
-                let tracks = this.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
+                let tracks = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
                 this.save_tracks_as_playlist(&tracks, save_title.clone(), window, cx);
             })));
 
@@ -146,7 +146,7 @@ impl Crate {
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let t = this.theme.clone();
-                let Some(n) = this.now.as_ref() else { return Vec::new() };
+                let Some(n) = this.playback.now.as_ref() else { return Vec::new() };
                 let (idx, queue_id, refill) = (n.idx, n.queue_id, n.refill.is_some());
                 let first = this.first_editable();
                 let all = entries(idx, n.tracks.len());
@@ -183,7 +183,7 @@ impl Crate {
                             let playing = i == idx;
                             let played = i < idx;
                             let editable = i >= first && i > idx;
-                            let stop_line = this.stop_after == Some(i) && i + 1 < this.now.as_ref().map(|n| n.tracks.len()).unwrap_or(0);
+                            let stop_line = this.playback.stop_after == Some(i) && i + 1 < this.playback.now.as_ref().map(|n| n.tracks.len()).unwrap_or(0);
                             let (bg, border, text) = (t.raised, t.line, t.text);
                             let gtitle = tr.title.clone();
                             let dkey = tr.rating_key.clone();
@@ -224,14 +224,14 @@ impl Crate {
                                         // past the 2px drag threshold, so play it; otherwise a
                                         // drag brought back to cancel.
                                         if dr.queue_id == queue_id && dr.from == i {
-                                            if wobbled_click(&dr.start, window) && this.now.as_ref().is_some_and(|n| n.queue_id == queue_id && n.idx != i) {
+                                            if wobbled_click(&dr.start, window) && this.playback.now.as_ref().is_some_and(|n| n.queue_id == queue_id && n.idx != i) {
                                                 this.play_from(i, 0, cx);
                                             }
                                             return;
                                         }
                                         let first = this.first_editable();
                                         // Where the dragged track is now, nearest its old place.
-                                        let from = this.now.as_ref().filter(|n| n.queue_id == dr.queue_id).and_then(|n| {
+                                        let from = this.playback.now.as_ref().filter(|n| n.queue_id == dr.queue_id).and_then(|n| {
                                             let at = |j: usize| n.tracks.get(j).is_some_and(|t| t.rating_key == dr.key);
                                             if at(dr.from) { Some(dr.from) } else { (first..n.tracks.len()).filter(|&j| at(j)).min_by_key(|&j| j.abs_diff(dr.from)) }
                                         });
@@ -315,7 +315,7 @@ impl Crate {
                                     }),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.now.as_ref().is_some_and(|n| n.idx != i) {
+                                    if this.playback.now.as_ref().is_some_and(|n| n.idx != i) {
                                         this.play_from(i, 0, cx);
                                     }
                                 }))

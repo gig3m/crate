@@ -53,7 +53,7 @@ impl Crate {
                         let th = if th.is_empty() { format!("/library/metadata/{k}/thumb") } else { th.clone() };
                         this.request_thumb(&th);
                         // An album cover each too (artist mix collages fill with these).
-                        if let Some(t) = this.albums.iter().find(|a| a.artist_key == *k).map(|a| a.thumb.clone()) {
+                        if let Some(t) = this.catalog.albums.iter().find(|a| a.artist_key == *k).map(|a| a.thumb.clone()) {
                             this.request_thumb(&t);
                         }
                     }
@@ -105,7 +105,7 @@ impl Crate {
 
     pub(crate) fn open_sonic(&mut self, cx: &mut Context<Self>) {
         if self.sonic.from.is_none() {
-            self.sonic.from = self.now.as_ref().and_then(|n| n.tracks.get(n.idx).cloned());
+            self.sonic.from = self.playback.now.as_ref().and_then(|n| n.tracks.get(n.idx).cloned());
         }
         if !matches!(self.view, View::Soon("sonic")) {
             self.go(View::Soon("sonic"));
@@ -356,7 +356,7 @@ impl Crate {
         } else {
             "Pick where to start and where to end up.".into()
         };
-        let now_track = self.now.as_ref().and_then(|n| n.tracks.get(n.idx).cloned());
+        let now_track = self.playback.now.as_ref().and_then(|n| n.tracks.get(n.idx).cloned());
 
         div()
             .id("sonic")

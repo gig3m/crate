@@ -27,7 +27,7 @@ impl Crate {
 
     /// Now Playing covers the lists (it isn't drawn in the compact layout).
     fn overlay_shown(&self) -> bool {
-        self.now_playing && self.now.is_some() && !self.compact
+        self.ui.now_playing && self.playback.now.is_some() && !self.ui.compact
     }
 
     /// Where the cursor starts: the first row on screen, not the top of the list.
@@ -59,11 +59,11 @@ impl Crate {
         if len == 0 {
             return;
         }
-        let next = match self.cursor {
+        let next = match self.ui.cursor {
             None => self.first_visible().min(len - 1),
             Some(c) => (c as isize + delta).clamp(0, len as isize - 1) as usize,
         };
-        self.cursor = Some(next);
+        self.ui.cursor = Some(next);
         match &self.view {
             View::Library => {
                 let row = if self.lib_list { next } else { next / self.cols.max(1) };
@@ -96,7 +96,7 @@ impl Crate {
 
     /// Enter: open the album under the cursor, or play the track under it.
     pub(crate) fn activate_cursor(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.cursor else { return };
+        let Some(c) = self.ui.cursor else { return };
         if self.overlay_shown() {
             return;
         }
@@ -121,12 +121,12 @@ impl Crate {
 
     /// x: mark or unmark the album under the cursor (Albums only).
     pub(crate) fn toggle_cursor_mark(&mut self, cx: &mut Context<Self>) {
-        let (View::Library, Some(c)) = (&self.view, self.cursor) else { return };
+        let (View::Library, Some(c)) = (&self.view, self.ui.cursor) else { return };
         let Some(key) = self.album(self.cell_album(c)).map(|a| a.rating_key.clone()) else { return };
-        if let Some(p) = self.selection.iter().position(|k| *k == key) {
-            self.selection.remove(p);
+        if let Some(p) = self.ui.selection.iter().position(|k| *k == key) {
+            self.ui.selection.remove(p);
         } else {
-            self.selection.push(key);
+            self.ui.selection.push(key);
         }
         cx.notify();
     }
@@ -136,18 +136,18 @@ impl Crate {
         let mut note = None;
         let seed: Option<(String, String)> = match &self.view {
             _ if self.overlay_shown() => None,
-            View::Library if !self.selection.is_empty() => {
-                let key = self.selection[0].clone();
-                let title = self.albums.iter().find(|a| a.rating_key == key).map(|a| a.title.clone()).unwrap_or_default();
-                if self.selection.len() > 1 {
+            View::Library if !self.ui.selection.is_empty() => {
+                let key = self.ui.selection[0].clone();
+                let title = self.catalog.albums.iter().find(|a| a.rating_key == key).map(|a| a.title.clone()).unwrap_or_default();
+                if self.ui.selection.len() > 1 {
                     // Plex radio takes one seed; say which one was used.
                     note = Some("radio starts from one album: the first marked".to_string());
                 }
-                self.selection.clear();
+                self.ui.selection.clear();
                 Some((key, title))
             }
-            View::Library => self.cursor.and_then(|c| self.album(self.cell_album(c))).map(|a| (a.rating_key.clone(), a.title.clone())),
-            View::Album { ix, tracks } => match (self.cursor, tracks) {
+            View::Library => self.ui.cursor.and_then(|c| self.album(self.cell_album(c))).map(|a| (a.rating_key.clone(), a.title.clone())),
+            View::Album { ix, tracks } => match (self.ui.cursor, tracks) {
                 (Some(c), Some(t)) if c < t.len() => Some((t[c].rating_key.clone(), t[c].title.clone())),
                 _ => self.album(*ix).map(|a| (a.rating_key.clone(), a.title.clone())),
             },
@@ -155,12 +155,12 @@ impl Crate {
             _ => None,
         };
         // Nothing picked on screen (or Now Playing is up): the playing track.
-        let seed = seed.or_else(|| self.now.as_ref().and_then(|n| n.tracks.get(n.idx)).map(|t| (t.rating_key.clone(), t.title.clone())));
+        let seed = seed.or_else(|| self.playback.now.as_ref().and_then(|n| n.tracks.get(n.idx)).map(|t| (t.rating_key.clone(), t.title.clone())));
         match seed {
             Some((key, title)) => {
                 let name = format!("{title} Radio");
                 // The note shows when this radio's queue starts; any other queue drops it.
-                self.play_note = note.map(|n| (name.clone(), n));
+                self.playback.play_note = note.map(|n| (name.clone(), n));
                 self.play_radio(&key, name, cx);
             }
             None => {

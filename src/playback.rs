@@ -1,0 +1,799 @@
+//! Playback queue state, transport commands and the audio engine event loop.
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use crate_audio::audio::{Engine, Event as AudioEvent};
+use gpui::Context;
+
+use crate::{
+    Crate, account, instance,
+    mpris::{Transport, Update as MprisUpdate},
+    plex::{Album, Track},
+    plex_call, queue, reporting, theme,
+};
+
+pub(crate) struct Now {
+    /// What started playback: an album title or station name.
+    pub(crate) context: String,
+    /// Album rating key when an album is the context, or
+    /// "playlist:<key>" when a playlist is.
+    pub(crate) context_key: Option<String>,
+    pub(crate) tracks: Vec<Track>,
+    /// index -> leveling gain the decoder applied, from engine TrackStarted events.
+    pub(crate) level: HashMap<usize, f32>,
+    /// index -> (source rate, bits), from engine TrackStarted events.
+    pub(crate) formats: HashMap<usize, (u32, u32)>,
+    /// index -> transcode bitrate (kbps) of what the engine opened; absent = original file.
+    pub(crate) transcoded: HashMap<usize, u32>,
+    /// Indices the engine played from a local (offline) file.
+    pub(crate) local_played: std::collections::HashSet<usize>,
+    /// Furthest queue index the engine skipped (couldn't open): counts as
+    /// reached for the radio refill, though it was never heard.
+    pub(crate) skipped_to: usize,
+    /// Album track index the current engine started at, and the offset into it.
+    pub(crate) start_idx: usize,
+    pub(crate) start_ms: u64,
+    /// Engine-relative track index -> start on the played-time clock (us).
+    boundaries: Vec<u64>,
+    pub(crate) idx: usize,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) graph_rate: u32,
+    pub(crate) paused: bool,
+    pub(crate) finished: bool,
+    sent_idx: Option<usize>,
+    announcement: usize,
+    /// Station key to fetch more tracks from as the queue runs low (radio).
+    pub(crate) refill: Option<String>,
+    pub(crate) refilling: bool,
+    /// One past the last queue index the current engine was given.
+    pub(crate) engine_end: usize,
+    /// Identifies this queue so late replies (radio refills) can't land on another.
+    pub(crate) queue_id: u64,
+    /// The user stopped, or the engine failed: don't continue on our own.
+    pub(crate) stopped: bool,
+    pub(crate) timeline: reporting::Timeline,
+    /// Rating keys in the order the queue started, to undo shuffle.
+    pub(crate) orig_order: Vec<String>,
+    /// The queue index whose start failed (an Audio error): Play moves past
+    /// it instead of retrying it forever.
+    failed_at: Option<usize>,
+}
+
+impl Now {
+    /// A queue brought back from the last session: paused, no engine yet.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restored(
+        context: String,
+        context_key: Option<String>,
+        tracks: Vec<Track>,
+        idx: usize,
+        elapsed_ms: u64,
+        refill: Option<String>,
+        orig_order: Vec<String>,
+        queue_id: u64,
+    ) -> Self {
+        Self {
+            start_idx: idx,
+            start_ms: elapsed_ms,
+            elapsed_ms,
+            paused: true,
+            refill,
+            ..Self::new(context, context_key, tracks, idx, orig_order, queue_id)
+        }
+    }
+
+    fn new(context: String, context_key: Option<String>, tracks: Vec<Track>, idx: usize, orig_order: Vec<String>, queue_id: u64) -> Self {
+        Now {
+            context,
+            context_key,
+            tracks,
+            formats: HashMap::new(),
+            transcoded: HashMap::new(),
+            local_played: Default::default(),
+            skipped_to: 0,
+            level: HashMap::new(),
+            start_idx: 0,
+            start_ms: 0,
+            boundaries: Vec::new(),
+            idx,
+            elapsed_ms: 0,
+            graph_rate: 0,
+            paused: false,
+            finished: false,
+            sent_idx: None,
+            announcement: 0,
+            refill: None,
+            refilling: false,
+            engine_end: 0,
+            queue_id,
+            stopped: false,
+            timeline: reporting::Timeline::default(),
+            orig_order,
+            failed_at: None,
+        }
+    }
+}
+
+impl Crate {
+    /// Play `track_key` in the context of its album.
+    pub(crate) fn play_track_in_album(&mut self, album_key: &str, track_key: String, cx: &mut Context<Self>) {
+        let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
+        self.request_art(&album);
+        self.playback.play_intent += 1;
+        let intent = self.playback.play_intent;
+        self.with_tracks(album, cx, move |this, album, tracks, cx| {
+            // Something else was played since the click.
+            if this.playback.play_intent != intent {
+                return;
+            }
+            let Some(start) = tracks.iter().position(|t| t.rating_key == track_key) else {
+                // Only possible offline: that track wasn't kept.
+                this.say(format!("That track isn't in the offline copy of {}", album.title));
+                cx.notify();
+                return;
+            };
+            this.play_tracks(album, tracks, start, cx);
+        });
+    }
+
+    pub(crate) fn play_album(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(album) = self.album(ix).cloned() else { return };
+        self.request_art(&album);
+        self.status = format!("Loading {}…", album.title).into();
+        cx.notify();
+        self.playback.play_intent += 1;
+        let intent = self.playback.play_intent;
+        self.with_tracks(album, cx, move |this, album, tracks, cx| {
+            if this.playback.play_intent == intent && !tracks.is_empty() {
+                this.play_tracks(album, tracks, 0, cx);
+            }
+        });
+    }
+
+    /// For a page's play button: `(sounding, here)`. `here` means the queue
+    /// was started from `context_key`, so the button is play/pause (which
+    /// also carries on after a stop or "stop after this track", as the
+    /// player bar does); sounding means it's playing now, so it shows pause.
+    pub(crate) fn context_play(&self, context_key: &str) -> (bool, bool) {
+        match self.playback.now.as_ref().filter(|n| n.context_key.as_deref() == Some(context_key)) {
+            Some(n) => (!n.paused && !n.finished && !n.stopped, true),
+            None => (false, false),
+        }
+    }
+
+    pub(crate) fn play_tracks(&mut self, album: Album, tracks: Vec<Track>, start: usize, cx: &mut Context<Self>) {
+        self.start_queue(album.title, Some(album.rating_key), tracks, start, cx);
+    }
+
+    /// Play `tracks` from `start`; `context` names what's playing.
+    pub(crate) fn start_queue(
+        &mut self,
+        context: String,
+        context_key: Option<String>,
+        tracks: Vec<Track>,
+        start: usize,
+        cx: &mut Context<Self>,
+    ) {
+        // Every index into `now.tracks` assumes idx < len.
+        if start >= tracks.len() {
+            self.status = format!("{context}: nothing to play").into();
+            cx.notify();
+            return;
+        }
+        self.playback.queue_seq += 1;
+        self.playback.play_intent += 1;
+        self.playback.stop_after = None;
+        // A note is for one named play; any other queue drops it.
+        if self.playback.play_note.as_ref().is_some_and(|(ctx, _)| *ctx != context) {
+            self.playback.play_note = None;
+        }
+        self.report_stop();
+        let orig_order: Vec<String> = tracks.iter().map(|t| t.rating_key.clone()).collect();
+        let mut tracks = tracks;
+        if self.playback.shuffle {
+            crate::shuffle(&mut tracks[start + 1..]);
+        }
+        for t in &tracks {
+            self.request_thumb(&t.thumb.clone());
+        }
+        self.playback.now = Some(Now::new(context, context_key, tracks, start, orig_order, self.playback.queue_seq));
+        // With leveling on, the first track needs its gain before it starts
+        // (bounded: Plex answers in tens of ms on a LAN; give up after 1.5 s).
+        let tracks = self.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
+        // Wait only if the tracks about to play are missing gains; earlier ones fill in behind.
+        let mut missing = self.missing_gains(&tracks[start.min(tracks.len())..(start + 50).min(tracks.len())], 0);
+        if missing.is_empty() {
+            self.play_from(start, 0, cx);
+            if self.leveling != theme::Leveling::Off {
+                self.fill_gains(&tracks, start, cx);
+            }
+            return;
+        }
+        // Wait only for the first batch (the tracks about to play); the rest fill in behind.
+        missing.truncate(50);
+        let seq = self.playback.queue_seq;
+        // The old queue's audio stops now, not when the new one starts, and its
+        // poll loop ends so its events can't land on the new queue.
+        self.playback.engine = None;
+        self.playback.play_gen += 1;
+        self.playback.pending_start = Some(seq);
+        let rx = plex_call(move |c| async move {
+            tokio::time::timeout(Duration::from_millis(1500), c.track_gains(missing)).await.map_err(|_| anyhow::anyhow!("timed out"))?
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(found)) => this.gains.extend(found),
+                    Ok(Err(e)) => eprintln!("[crate] loudness: {e:#}"),
+                    Err(_) => {}
+                }
+                // Start only if this queue is still the one waiting (nothing stopped,
+                // paused, skipped or replaced it meanwhile).
+                if this.playback.pending_start == Some(seq) && this.playback.engine.is_none() {
+                    this.play_from(start, 0, cx);
+                }
+                // Either way, while it's the current queue: load the rest and retune
+                // the engine's unopened tracks (it may have been started by Play).
+                if let Some(n) = this.playback.now.as_ref().filter(|n| n.queue_id == seq) {
+                    let (rest, idx) = (n.tracks.clone(), n.idx);
+                    // Apply the gains just received now, not after the rest load.
+                    this.sync_upcoming();
+                    this.fill_gains(&rest, idx, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Track keys among `tracks` whose loudness isn't known yet (none when
+    /// leveling is off), from `from` onward first, then the ones before it.
+    pub(crate) fn missing_gains(&self, tracks: &[Track], from: usize) -> Vec<String> {
+        if self.leveling == theme::Leveling::Off {
+            return Vec::new();
+        }
+        let from = from.min(tracks.len());
+        let mut seen = std::collections::HashSet::new();
+        tracks[from..]
+            .iter()
+            .chain(&tracks[..from])
+            .filter(|t| !self.gains.contains_key(&t.rating_key) && seen.insert(t.rating_key.as_str()))
+            .map(|t| t.rating_key.clone())
+            .collect()
+    }
+
+    /// Fetch loudness for `tracks` in the background, then re-hand the engine
+    /// its unopened tracks with their gains (the playing one keeps its gain).
+    pub(crate) fn fill_gains(&mut self, tracks: &[Track], from: usize, cx: &mut Context<Self>) {
+        let missing = self.missing_gains(tracks, from);
+        if missing.is_empty() {
+            self.sync_upcoming();
+            return;
+        }
+        let rx = plex_call(move |c| async move { c.track_gains(missing).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                this.update(cx, |this, _| {
+                    match res {
+                        Ok(found) => this.gains.extend(found),
+                        Err(e) => eprintln!("[crate] loudness: {e:#}"),
+                    }
+                    this.sync_upcoming();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn art_path(album_key: &str) -> std::path::PathBuf {
+        crate::plex::audio_cache_dir().join(format!("art-{}-{album_key}.jpg", account::scope()))
+    }
+
+    /// (Re)start the engine at album track `idx`, `ms` into it.
+    pub(crate) fn play_from(&mut self, idx: usize, ms: u64, cx: &mut Context<Self>) {
+        // Read first, so an early return can't leave it set for a later play.
+        let start_paused = std::mem::take(&mut self.playback.start_paused);
+        // The track a user action started (a seek restarts the current one).
+        self.playback.user_jump = Some(idx);
+        // Jumping past the stop point, or back to an earlier track, ends "stop
+        // after" (and the engine gets the whole queue again).
+        if let Some(s) = self.playback.stop_after
+            && let Some(cur) = self.playback.now.as_ref().map(|n| n.idx)
+            && (idx > s || idx < cur)
+        {
+            self.playback.stop_after = None;
+        }
+        // An explicit start supersedes a queue waiting on loudness.
+        self.playback.pending_start = None;
+        // The new engine reports its own gains; don't show the old one's meanwhile.
+        if let Some(n) = self.playback.now.as_mut() {
+            n.level.clear();
+            n.transcoded.clear();
+            n.local_played.clear();
+            n.formats.clear();
+            n.skipped_to = 0;
+        }
+        let Some(now) = self.playback.now.as_mut() else { return };
+        if idx >= now.tracks.len() {
+            return;
+        }
+        now.timeline.before_seek(idx, ms, now.elapsed_ms, &now.tracks[idx]);
+        self.playback.engine = None; // dropping stops the old one
+        let Some(now) = self.playback.now.as_ref() else { return };
+        let tracks = &now.tracks;
+        let range = self.engine_slice(tracks, idx);
+        let mut queue = self.sources(&tracks[range.clone()], None);
+        // A seek into a transcoded track that isn't cached: Plex starts the
+        // encode there rather than from 0:00.
+        if ms > 0
+            && let Some(first) = queue.first_mut()
+            && let Some(at) = first.src.starting_at(ms)
+        {
+            first.src = at;
+        }
+        let eq = self.eq_gains();
+        let Some(now) = self.playback.now.as_mut() else { return };
+        match Engine::play_from(queue, ms, self.playback.target.clone()) {
+            Ok(e) => {
+                if start_paused {
+                    // Before the stream activates, so nothing is heard.
+                    e.set_active(false);
+                }
+                e.set_volume(self.playback.volume.powi(3));
+                e.set_eq(eq);
+                self.playback.engine = Some(e);
+                now.start_idx = idx;
+                now.start_ms = ms;
+                now.boundaries.clear();
+                now.idx = idx;
+                now.elapsed_ms = ms;
+                now.paused = start_paused;
+                now.failed_at = None;
+                now.finished = false;
+                now.stopped = false;
+                now.engine_end = range.end;
+                // A note for the play that just started (e.g. which marked album seeded radio).
+                match self.playback.play_note.take() {
+                    Some((ctx, note)) if ctx == now.context => self.status = format!("Playing {} · {note}", now.context).into(),
+                    // Seeks and resumes (ms > 0) restart the engine too; only a fresh start says so.
+                    _ if ms == 0 && !start_paused => self.status = format!("Playing {}", now.context).into(),
+                    _ => {}
+                }
+                let _ = self.mpris.send(MprisUpdate::Status { playing: !start_paused, stopped: false });
+                if ms > 0 {
+                    let _ = self.mpris.send(MprisUpdate::Seeked(ms));
+                }
+            }
+            Err(e) => self.status = format!("Audio error: {e:#}").into(),
+        }
+        self.playback.play_gen += 1;
+        let gen_id = self.playback.play_gen;
+        // Poll only while this engine is current (idle stays ~0%).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let keep = this.update(cx, |this, cx| this.playback.play_gen == gen_id && this.poll_engine(cx)).unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn transport(&mut self, t: Transport, cx: &mut Context<Self>) {
+        // These work with nothing playing.
+        match t {
+            Transport::Raise => {
+                // Ask Hyprland now: a hidden window may not render to act on the flag.
+                instance::focus_hint();
+                self.ui.raise_requested = true;
+                cx.notify();
+                return;
+            }
+            Transport::SetVolume(v) => return self.set_volume(v, cx),
+            Transport::SetShuffle(on) => return self.set_modes(Some(on), None, cx),
+            Transport::SetRepeat(r) => return self.set_modes(None, Some(r), cx),
+            _ => {}
+        }
+        // Pause and Stop cancel a queue still waiting on loudness; anything that
+        // starts playback goes through play_from, which supersedes it. A no-op
+        // (Next at the end) leaves the wait alone.
+        if cancels_play(t, self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished)) {
+            // Invalidate album, station and mix requests even before a queue exists.
+            self.playback.play_intent += 1;
+            self.playback.pending_start = None;
+        }
+        let Some(now) = self.playback.now.as_mut() else { return };
+        let (idx, elapsed, n) = (now.idx, now.elapsed_ms, now.tracks.len());
+        eprintln!("[crate] transport {t:?}");
+        match t {
+            Transport::PlayPause | Transport::Play | Transport::Pause => {
+                let want_pause = match t {
+                    Transport::Play => false,
+                    Transport::Pause => true,
+                    _ => !now.paused,
+                };
+                if now.finished {
+                    // After a finish (paused stays false), PlayPause means play again:
+                    // from the top at the end of the queue, else from the current
+                    // track (an error or a radio refill that ran dry mid-queue).
+                    if !matches!(t, Transport::Pause) {
+                        // Stopped there on purpose: the engine was given nothing
+                        // past this track though more is queued.
+                        // (Not after Stop or an error mid-track: that track resumes.)
+                        let stopped_here = !now.stopped
+                            && (self.playback.stop_after == Some(idx)
+                                || (now.engine_end == idx + 1 && idx + 1 < n && self.playback.repeat != queue::Repeat::One));
+                        self.playback.stop_after = None;
+                        let from = if idx + 1 >= n {
+                            0
+                        } else if stopped_here {
+                            // Stopped on purpose after this track: go on.
+                            idx + 1
+                        } else if now.failed_at == Some(idx) {
+                            // That track couldn't start: go on to the next.
+                            idx + 1
+                        } else {
+                            idx
+                        };
+                        self.play_from(from, 0, cx);
+                    }
+                    return;
+                }
+                if want_pause {
+                    self.playback.pending_start = None;
+                }
+                now.paused = want_pause;
+                if want_pause {
+                    self.save_resume();
+                }
+                if let Some(e) = &self.playback.engine {
+                    e.set_active(!want_pause);
+                } else if !want_pause {
+                    // No engine (a queue still waiting on loudness, or paused while
+                    // waiting): play starts it here.
+                    self.play_from(idx, elapsed, cx);
+                    return;
+                }
+                let _ = self.mpris.send(MprisUpdate::Status { playing: !want_pause, stopped: false });
+                cx.notify();
+            }
+            Transport::Next => {
+                if idx + 1 < n {
+                    self.play_from(idx + 1, 0, cx);
+                } else if self.playback.repeat == queue::Repeat::All && n > 0 && now.refill.is_none() {
+                    // Repeat All: Next at the end wraps to the top.
+                    self.play_from(0, 0, cx);
+                }
+            }
+            Transport::Prev => {
+                if elapsed > 3000 || idx == 0 {
+                    self.play_from(idx, 0, cx);
+                } else {
+                    self.play_from(idx - 1, 0, cx);
+                }
+            }
+            Transport::Seek(off) => {
+                let len = now.tracks[idx].duration_ms;
+                let to = (elapsed as i64 + off).clamp(0, len.saturating_sub(1000) as i64) as u64;
+                // A seek while paused stays paused.
+                self.playback.start_paused = now.paused && !now.finished;
+                self.play_from(idx, to, cx);
+            }
+            Transport::SeekTrack(queue, announcement, ms) => {
+                if now.sent_idx == Some(now.idx) && (queue, announcement) == (now.queue_id, now.announcement) {
+                    self.transport(Transport::SetPosition(ms), cx);
+                }
+            }
+            Transport::SetPosition(ms) => {
+                // Clamped like relative seeks: a seek to the very end (a drag
+                // released at the right edge, MPRIS) is a fatal seek error.
+                let len = now.tracks[idx].duration_ms;
+                let to = if len > 0 { ms.min(len.saturating_sub(1000)) } else { ms };
+                self.playback.start_paused = now.paused && !now.finished;
+                self.play_from(idx, to, cx);
+            }
+            Transport::SetShuffle(_) | Transport::SetRepeat(_) | Transport::SetVolume(_) | Transport::Raise => {}
+            Transport::Stop => {
+                self.playback.engine = None;
+                now.finished = true;
+                now.stopped = true;
+                self.report_stop();
+                let Some(now) = self.playback.now.as_mut() else { return };
+                now.paused = true;
+                let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: true });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Returns false once playback is over.
+    fn poll_engine(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(engine), Some(now)) = (self.playback.engine.as_ref(), self.playback.now.as_mut()) else { return false };
+        let mut failed = false;
+        while let Ok(ev) = engine.events.try_recv() {
+            match ev {
+                AudioEvent::TrackStarted { index, label, source_rate, bits, at_us, gain, .. } => {
+                    // The engine's queue must match ours, or the UI shows the wrong track.
+                    let want = now.tracks.get(now.start_idx + index).and_then(|t| t.part_key.split('/').nth(3)).unwrap_or("?");
+                    if !label.contains(&format!("part-{want}.")) {
+                        eprintln!("[crate] queue mismatch at {}: engine opened {label}, expected part {want}", now.start_idx + index);
+                    } else if std::env::var_os("CRATE_TRACE").is_some() {
+                        eprintln!("[crate] engine opened {label} for #{}", now.start_idx + index);
+                    }
+                    now.formats.insert(now.start_idx + index, (source_rate, bits));
+                    // Local files are labelled by file name, streams "plex:...".
+                    if label.starts_with("plex:") {
+                        now.local_played.remove(&(now.start_idx + index));
+                    } else {
+                        now.local_played.insert(now.start_idx + index);
+                    }
+                    match transcoded_kbps(&label) {
+                        Some(k) => now.transcoded.insert(now.start_idx + index, k),
+                        None => now.transcoded.remove(&(now.start_idx + index)),
+                    };
+                    // What the decoder really applies to this playback (not what we last asked for).
+                    now.level.insert(now.start_idx + index, gain);
+                    // A skipped track before this one gets a zero-length slot.
+                    while now.boundaries.len() < index {
+                        now.boundaries.push(at_us);
+                    }
+                    if now.boundaries.len() == index {
+                        now.boundaries.push(at_us);
+                    }
+                }
+                AudioEvent::Skipped { index, error, partial } => {
+                    let title = now.tracks.get(now.start_idx + index).map(|t| t.title.clone()).unwrap_or_default();
+                    eprintln!("[crate] skipped #{} {title}: {error}", now.start_idx + index);
+                    now.skipped_to = now.skipped_to.max(now.start_idx + index);
+                    let what = if partial { "stopped part-way" } else { "couldn't load it" };
+                    self.status = format!("Skipped \u{201c}{title}\u{201d}: {what} ({error})").into();
+                }
+                AudioEvent::Reconnected { from, to, silent_ms } => {
+                    eprintln!("[crate] rate change {from} -> {to}: {silent_ms:.1} ms");
+                }
+                AudioEvent::Finished => now.finished = true,
+                AudioEvent::Error(e) => {
+                    eprintln!("[crate] audio: {e}");
+                    self.status = format!("Audio error: {e}").into();
+                    now.finished = true;
+                    now.stopped = true;
+                    // Only a start that never got going; a mid-track failure
+                    // (PipeWire, say) leaves the track to be played again.
+                    if now.elapsed_ms <= now.start_ms + 500 {
+                        now.failed_at = Some(now.idx);
+                    }
+                    failed = true;
+                }
+                AudioEvent::FirstAudio { ms_since_play } => {
+                    eprintln!("[crate] first audio {ms_since_play:.0} ms");
+                }
+            }
+        }
+        let played_us = engine.stats.played_us.load(std::sync::atomic::Ordering::Relaxed);
+        now.graph_rate = engine.stats.graph_rate.load(std::sync::atomic::Ordering::Relaxed);
+        // Current track: the last engine boundary at or before the played clock.
+        let rel = now.boundaries.iter().rposition(|&b| b <= played_us).unwrap_or(0);
+        let base = now.boundaries.get(rel).copied().unwrap_or(0);
+        now.idx = (now.start_idx + rel).min(now.tracks.len().saturating_sub(1));
+        now.elapsed_ms = (played_us - base.min(played_us)) / 1000 + if rel == 0 { now.start_ms } else { 0 };
+
+        // Cover arrived after the track was announced: write it and re-announce.
+        let cur = &now.tracks[now.idx];
+        let art = Self::art_path(&cur.album_key);
+        let new_art = !art.exists() && self.art.get(&cur.thumb).is_some_and(|img| std::fs::write(&art, img.bytes()).is_ok());
+        let announced = now.sent_idx != Some(now.idx);
+        if announced {
+            // Queue edits can put a different song at a previously played index.
+            now.announcement += 1;
+        }
+        if announced || new_art {
+            now.sent_idx = Some(now.idx);
+            let tr = &now.tracks[now.idx];
+            let art = Self::art_path(&tr.album_key);
+            let _ = self.mpris.send(MprisUpdate::Track {
+                id: format!("{}_{}", now.queue_id, now.announcement),
+                title: tr.title.clone(),
+                artist: tr.artist.clone(),
+                album: tr.album_title.clone(),
+                length_ms: tr.duration_ms,
+                art_url: art.exists().then(|| format!("file://{}", art.display())),
+            });
+        }
+        let rk = now.tracks[now.idx].rating_key.clone();
+        let album_key = now.tracks[now.idx].album_key.clone();
+        // A detail fetch that failed gets one retry each time the track is
+        // announced (it starts), not on every poll.
+        if announced {
+            self.detail_failed.remove(&rk);
+            self.save_resume();
+            // Past the stop point. If the engine had already opened the next
+            // track when "stop after" was set (its last seconds), stop now,
+            // paused at that track's start; a skip past it just ends it.
+            // Whether this track started because of the user (Next, a click,
+            // a new queue) rather than the queue playing on.
+            let cur = self.playback.now.as_ref().map(|n| n.idx);
+            let jumped = self.playback.user_jump.take().is_some_and(|j| Some(j) == cur);
+            if let Some(stop) = self.playback.stop_after
+                && let Some(idx) = cur
+                && idx > stop
+            {
+                self.playback.stop_after = None;
+                if idx == stop + 1 && !jumped {
+                    self.playback.start_paused = true;
+                    self.play_from(idx, 0, cx);
+                    self.say("Stopped after that track, as asked");
+                }
+            }
+        }
+        self.request_track_detail(rk, cx);
+        // Now Playing's ambient field comes from the album's UltraBlur colors.
+        self.request_album_detail(album_key, cx);
+        self.guest_dj_tick(cx);
+        let Some(now) = self.playback.now.as_mut() else { return false };
+        // Radio: fetch the next window when two tracks from the end.
+        if let Some(key) = now.refill.clone()
+            && !now.refilling
+            && now.idx.max(now.skipped_to) + 2 >= now.tracks.len()
+        {
+            now.refilling = true;
+            let qid = now.queue_id;
+            let rx = fetch_more(key);
+            cx.spawn(async move |this, cx| {
+                let res = rx.await;
+                this.update(cx, |this, cx| {
+                    // Another queue started meanwhile: these tracks aren't for it.
+                    let Some(now) = this.playback.now.as_mut().filter(|n| n.queue_id == qid) else { return };
+                    now.refilling = false;
+                    // Radio was turned off for this queue meanwhile (Clear upcoming).
+                    if now.refill.is_none() {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(more)) => {
+                            let have: HashSet<String> = now.tracks.iter().map(|t| t.rating_key.clone()).collect();
+                            let more: Vec<Track> = more.into_iter().filter(|t| !have.contains(&t.rating_key)).collect();
+                            if more.is_empty() {
+                                now.refill = None; // station ran dry
+                                // The engine may already have finished: repeat-all wraps now.
+                                if now.finished && !now.stopped {
+                                    this.repeat_on_finish(cx);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            let thumbs: Vec<String> = more.iter().map(|t| t.thumb.clone()).collect();
+                            now.tracks.extend(more.iter().cloned());
+                            now.orig_order.extend(more.iter().map(|t| t.rating_key.clone()));
+                            // Gapless: hand them to the running engine (unless it already finished,
+                            // or repeat-one keeps it to the current track).
+                            if this.playback.repeat != queue::Repeat::One
+                                && let Some(e) = this.playback.engine.as_ref()
+                                && let Some(n) = this.playback.now.as_ref()
+                                && n.engine_end == n.tracks.len() - more.len()
+                                && this.playback.stop_after.is_none_or(|s| n.engine_end <= s)
+                                && e.append(this.sources(&more, n.tracks.len().checked_sub(more.len() + 1).and_then(|p| n.tracks.get(p))))
+                                && let Some(n) = this.playback.now.as_mut()
+                            {
+                                n.engine_end = n.tracks.len();
+                                // Appended at unity if their loudness isn't known yet; retune once it is.
+                                this.fill_gains(&more, 0, cx);
+                            }
+                            for th in thumbs {
+                                this.request_thumb(&th);
+                            }
+                            // The engine already ran out while we fetched: continue now.
+                            if let Some(n) = this.playback.now.as_ref()
+                                && n.finished
+                                && !n.stopped
+                                && n.engine_end < n.tracks.len()
+                                && this.playback.stop_after.is_none_or(|s| n.engine_end <= s)
+                            {
+                                let from = n.engine_end;
+                                this.play_from(from, 0, cx);
+                            }
+                            cx.notify();
+                        }
+                        Ok(Err(e)) => {
+                            // Don't retry on every poll; the queue ends where it is.
+                            eprintln!("[crate] refill: {e:#}");
+                            now.refill = None;
+                            if now.finished && !now.stopped {
+                                this.repeat_on_finish(cx);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        // The engine reached the end of its queue but the queue has grown.
+        // ("Stop after" ends it at its track: that's why the engine got no more.)
+        let stop_here = self.playback.stop_after.is_some_and(|s| now.engine_end > s);
+        if now.finished && !failed && !now.stopped && !stop_here && now.engine_end < now.tracks.len() && self.playback.repeat != queue::Repeat::One {
+            let from = now.engine_end;
+            self.play_from(from, 0, cx);
+            return false;
+        }
+        if now.finished && !failed && !stop_here && self.repeat_on_finish(cx) {
+            return false;
+        }
+        let Some(now) = self.playback.now.as_mut() else { return false };
+        let _ = self.mpris.send(MprisUpdate::Position(now.elapsed_ms));
+        if now.finished {
+            let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: true });
+        }
+        cx.notify();
+        let keep = !now.finished;
+        self.report();
+        if failed {
+            // Stop the pipeline; Drop stops both engine threads.
+            self.playback.engine = None;
+        }
+        keep
+    }
+}
+
+fn cancels_play(command: Transport, playing: bool) -> bool {
+    matches!(command, Transport::Stop | Transport::Pause) || (playing && matches!(command, Transport::PlayPause))
+}
+
+/// The bitrate in a transcoded stream's engine label (`…part-<id>.tx<kbps>.ogg`,
+/// or `.mp3` from before Opus).
+fn transcoded_kbps(label: &str) -> Option<u32> {
+    // `part-<id>.tx<kbps>.ogg`, or `.tx<kbps>.at<secs>.ogg` for a transcode
+    // started at a seek point.
+    let rest = label.rsplit_once(".tx")?.1;
+    if !(rest.ends_with(".ogg") || rest.ends_with(".mp3")) {
+        return None;
+    }
+    rest.split('.').next()?.parse().ok()
+}
+
+fn fetch_more(key: String) -> tokio::sync::oneshot::Receiver<anyhow::Result<Vec<Track>>> {
+    plex_call(move |c| async move {
+        match key.strip_prefix("query:") {
+            Some(filter) => {
+                let section = crate::section();
+                c.random_tracks(&section, filter, 100).await
+            }
+            None => c.play_queue(&key).await.map(|(_, t)| t),
+        }
+    })
+}
+
+#[cfg(test)]
+mod transcode_tests {
+    #[test]
+    fn label_kbps() {
+        assert_eq!(super::transcoded_kbps("plex:part-46213.tx128.mp3"), Some(128));
+        assert_eq!(super::transcoded_kbps("plex:part-46213.tx192.ogg"), Some(192));
+        assert_eq!(super::transcoded_kbps("plex:part-46213.flac"), None);
+        assert_eq!(super::transcoded_kbps("plex:part-46213.mp3"), None);
+        assert_eq!(super::transcoded_kbps("song.txt.mp3"), None);
+        assert_eq!(super::transcoded_kbps("plex:part-46213.tx192.at150.ogg"), Some(192));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_and_stop_cancel_deferred_starts_even_without_a_queue() {
+        for playing in [false, true] {
+            assert!(cancels_play(Transport::Pause, playing));
+            assert!(cancels_play(Transport::Stop, playing));
+            assert_eq!(cancels_play(Transport::PlayPause, playing), playing);
+            assert!(!cancels_play(Transport::SetVolume(0.5), playing));
+        }
+    }
+}

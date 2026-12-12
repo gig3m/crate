@@ -77,7 +77,7 @@ impl Crate {
                 p.desc = desc;
             }
         }
-        self.now_playing = false;
+        self.ui.now_playing = false;
         if !matches!(&self.view, View::Mix { id: cur } if *cur == id) {
             self.go(View::Mix { id });
         }
@@ -91,14 +91,14 @@ impl Crate {
     pub(crate) fn play_mix(&mut self, id: String, title: String, desc: String, source: MixSource, cx: &mut Context<Self>) {
         let live = self.playing_mix() == Some(id.as_str())
             && self.mixes.get(&id).is_some_and(|p| p.source == source)
-            && self.now.as_ref().is_some_and(|n| !n.paused && !n.finished && !n.stopped);
+            && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished && !n.stopped);
         let radio = matches!(source, MixSource::Radio(_) | MixSource::Station(_));
         self.open_mix(id.clone(), title.clone(), desc, source, cx);
         if live {
-            self.play_note = None;
+            self.playback.play_note = None;
             return;
         }
-        self.play_intent += 1;
+        self.playback.play_intent += 1;
         let Some(p) = self.mixes.get(&id) else { return };
         let loading = p.tracks.is_none() && p.error.is_none();
         let ready = p.tracks.as_ref().is_some_and(|t| !t.is_empty());
@@ -111,7 +111,7 @@ impl Crate {
             self.load_mix(id.clone(), cx);
         }
         self.status = format!("Starting {title}…").into();
-        self.mix_autoplay = Some((id, self.play_intent));
+        self.mix_autoplay = Some((id, self.playback.play_intent));
     }
 
     /// Fetch a new batch for the mix.
@@ -222,7 +222,7 @@ impl Crate {
         if self.mix_autoplay.as_ref().is_some_and(|(m, _)| m == id) {
             let (_, intent) = self.mix_autoplay.take().expect("checked");
             let loaded = self.mixes.get(id).is_some_and(|p| p.tracks.is_some());
-            if self.play_intent == intent {
+            if self.playback.play_intent == intent {
                 if loaded {
                     self.start_mix(id, 0, cx);
                 } else {
@@ -235,14 +235,14 @@ impl Crate {
 
     /// The mix playing now, by page id.
     fn playing_mix(&self) -> Option<&str> {
-        self.now.as_ref().and_then(|n| n.context_key.as_deref()).and_then(|k| k.strip_prefix("mix:"))
+        self.playback.now.as_ref().and_then(|n| n.context_key.as_deref()).and_then(|k| k.strip_prefix("mix:"))
     }
 
     /// Tracks the page lists: the live queue while this mix plays (it grows
     /// as radio refills), else the page's batch.
     fn mix_tracks(&self, id: &str) -> Vec<Track> {
         if self.playing_mix() == Some(id)
-            && let Some(n) = self.now.as_ref()
+            && let Some(n) = self.playback.now.as_ref()
         {
             return n.tracks.clone();
         }
@@ -253,7 +253,7 @@ impl Crate {
     pub(crate) fn play_mix_from(&mut self, id: &str, i: usize, cx: &mut Context<Self>) {
         if self.playing_mix() == Some(id) {
             // A play of its own: a fresh batch still loading won't replace it.
-            self.play_intent += 1;
+            self.playback.play_intent += 1;
             self.play_from(i, 0, cx);
             return;
         }
@@ -266,9 +266,9 @@ impl Crate {
         let Some(p) = self.mixes.get(id) else { return };
         let Some(tracks) = p.tracks.clone().filter(|t| !t.is_empty()) else { return };
         let (title, station) = (p.title.clone(), p.station.clone());
-        self.play_intent += 1;
+        self.playback.play_intent += 1;
         self.start_queue(title, Some(format!("mix:{id}")), tracks, i, cx);
-        if let Some(n) = self.now.as_mut() {
+        if let Some(n) = self.playback.now.as_mut() {
             n.refill = station;
         }
     }
@@ -286,7 +286,7 @@ impl Crate {
     pub(crate) fn mix_view(&self, id: &str, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(p) = self.mixes.get(id) else { return div().into_any_element() };
         let tracks = self.mix_tracks(id);
-        let playing_here = (self.playing_mix() == Some(id)).then(|| self.now.as_ref().map(|n| n.idx)).flatten();
+        let playing_here = (self.playing_mix() == Some(id)).then(|| self.playback.now.as_ref().map(|n| n.idx)).flatten();
         let radio = matches!(p.source, MixSource::Radio(_) | MixSource::Station(_));
 
         // A 2x2 collage of the batch's covers (distinct albums first).
@@ -390,10 +390,10 @@ impl Crate {
                         .shadow_lg()
                         .cursor_pointer()
                         .hover(|d| d.opacity(0.9))
-                        .child(icons::icon(if playing_here.is_some() && self.now.as_ref().is_some_and(|n| !n.paused && !n.finished) { "pause" } else { "play" }, 22.0, t.base))
+                        .child(icons::icon(if playing_here.is_some() && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished) { "pause" } else { "play" }, 22.0, t.base))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.playing_mix() == Some(id1.as_str()) {
-                                this.play_intent += 1;
+                                this.playback.play_intent += 1;
                                 this.transport(crate::mpris::Transport::PlayPause, cx);
                             } else {
                                 this.play_mix_from(&id1, 0, cx);

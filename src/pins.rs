@@ -163,12 +163,12 @@ impl Crate {
     }
 
     fn open_pin(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        self.now_playing = false;
+        self.ui.now_playing = false;
         match pin.kind {
             PinKind::Playlist => self.open_playlist(pin.key, pin.title, cx),
-            PinKind::Album => match self.albums.iter().position(|a| a.rating_key == pin.key) {
+            PinKind::Album => match self.catalog.albums.iter().position(|a| a.rating_key == pin.key) {
                 Some(ix) => self.open_album(ix, cx),
-                None if self.albums.is_empty() => self.say("The library is still loading; try again in a moment"),
+                None if self.catalog.albums.is_empty() => self.say("The library is still loading; try again in a moment"),
                 None => self.say(format!("{} isn't in the library any more", pin.title)),
             },
             PinKind::Artist => self.open_artist(pin.key, pin.title, cx),

@@ -335,7 +335,7 @@ impl Crate {
                 match res {
                     Ok(Ok(())) => {
                         this.say(format!("Renamed to \u{201c}{title}\u{201d}"));
-                        for v in std::iter::once(&mut this.view).chain(this.back.iter_mut()).chain(this.fwd.iter_mut()) {
+                        for v in std::iter::once(&mut this.view).chain(this.navigation.pages_mut()) {
                             if let View::Playlist { key: cur, title: t, detail } = v
                                 && *cur == key
                             {
@@ -399,17 +399,15 @@ impl Crate {
                         // Drop it from history, and leave its page (closing a
                         // naming bar opened there) for the Playlists page.
                         let gone = |v: &View| matches!(v, View::Playlist { key: k, .. } if *k == key);
-                        this.back.retain(|v| !gone(v));
-                        this.fwd.retain(|v| !gone(v));
+                        this.navigation.remove_playlist(&key);
                         if gone(&this.view) {
-                            if matches!(this.back.last(), Some(View::Soon("playlists"))) {
-                                this.go_back_pub(cx);
+                            if matches!(this.navigation.previous(), Some(View::Soon("playlists"))) {
+                                this.go_back(cx);
                             } else {
-                                this.go_pub(View::Soon("playlists"));
+                                this.go(View::Soon("playlists"));
                             }
                             // Navigating pushed the deleted page into history.
-                            this.back.retain(|v| !gone(v));
-                            this.fwd.retain(|v| !gone(v));
+                            this.navigation.remove_playlist(&key);
                         }
                         this.reload_playlists(cx);
                         this.unpin_quietly(crate::pins::PinKind::Playlist, &key);
@@ -439,7 +437,7 @@ impl Crate {
 
     /// Copies of a playlist page in Back/Forward history refetch on return.
     fn forget_playlist_history(&mut self, key: &str) {
-        for v in self.back.iter_mut().chain(self.fwd.iter_mut()) {
+        for v in self.navigation.pages_mut() {
             if let View::Playlist { key: k, detail, .. } = v
                 && k == key
             {
@@ -570,7 +568,7 @@ impl Crate {
                     // Playing (or paused) from here: play/pause; else start it.
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.context_play(&here_ck).1 {
-                            this.play_intent += 1;
+                            this.playback.play_intent += 1;
                             this.transport(crate::mpris::Transport::PlayPause, cx);
                         } else {
                             this.play_playlist_from(0, false, cx);
@@ -652,7 +650,7 @@ impl Crate {
                 // by playlist item, so a track listed twice lights up once.
                 let ck = format!("playlist:{key}");
                 let playing_item = this
-                    .now
+                    .playback.now
                     .as_ref()
                     .filter(|n| n.context_key.as_deref() == Some(ck.as_str()))
                     .and_then(|n| n.tracks.get(n.idx))

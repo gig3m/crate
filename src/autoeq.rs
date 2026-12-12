@@ -154,7 +154,7 @@ impl Crate {
     pub(crate) fn toggle_autoeq_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.autoeq_picker.take().is_some() {
             self.autoeq_pick_gen += 1;
-            self.refocus = true;
+            self.ui.refocus = true;
             cx.notify();
             return;
         }
@@ -230,7 +230,7 @@ impl Crate {
                                     this.status = format!("Couldn't save the AutoEQ preset: {err}").into();
                                 }
                                 this.autoeq_picker = None;
-                                this.refocus = true;
+                                this.ui.refocus = true;
                                 this.set_eq_preset(crate::theme::EqPreset::AutoEq, window, cx);
                                 this.say(format!("AutoEQ: {label}"));
                             }

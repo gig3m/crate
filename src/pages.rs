@@ -91,25 +91,8 @@ impl Crate {
         }
     }
 
-    /// Artists in the library (from the album list), sorted by name.
-    fn artists(&self) -> Vec<(String, String, usize)> {
-        let mut m: std::collections::HashMap<&str, (&str, usize)> = std::collections::HashMap::new();
-        for a in &self.albums {
-            if !a.artist_key.is_empty() {
-                m.entry(a.artist_key.as_str()).or_insert((a.artist.as_str(), 0)).1 += 1;
-            }
-        }
-        let mut v: Vec<(String, String, usize)> = m.into_iter().map(|(k, (n, c))| (k.to_string(), n.to_string(), c)).collect();
-        v.sort_by_key(|a| a.1.to_lowercase().trim_start_matches("the ").to_string());
-        v
-    }
-
     pub(crate) fn artists_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.artist_cache_dirty {
-            self.artist_cache = self.artists();
-            self.artist_cache_dirty = false;
-        }
-        let n = self.artist_cache.len();
+        let n = self.catalog.artists().len();
         let cols = self.cols.max(1);
         let rows = n.div_ceil(cols);
         let list = uniform_list(
@@ -120,7 +103,7 @@ impl Crate {
                 let w = this.card_w;
                 range
                     .map(|r| {
-                        let row: Vec<(String, String, usize)> = (0..cols).filter_map(|c| this.artist_cache.get(r * cols + c).cloned()).collect();
+                        let row: Vec<(String, String, usize)> = (0..cols).filter_map(|c| this.catalog.artists().get(r * cols + c).cloned()).collect();
                         let cards: Vec<_> = row
                             .into_iter()
                             .map(|(key, name, count)| {
@@ -167,7 +150,7 @@ impl Crate {
             Some(im) => img(im).size(px(40.0)).flex_none().rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
             None => gpui::img(self.mark(crate::art::placeholder_for(&tr.thumb))).size(px(40.0)).flex_none().rounded(px(4.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
         };
-        let playing = self.now.as_ref().is_some_and(|n| n.tracks.get(n.idx).is_some_and(|x| x.rating_key == tr.rating_key));
+        let playing = self.playback.now.as_ref().is_some_and(|n| n.tracks.get(n.idx).is_some_and(|x| x.rating_key == tr.rating_key));
         div()
             .id(("trow", i))
             .h(px(52.0))
@@ -371,7 +354,7 @@ impl Crate {
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text_strong)).truncate().child(a.title.clone()))
                             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).truncate().child(a.artist.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ix) = this.albums.iter().position(|x| x.rating_key == open_key) {
+                                if let Some(ix) = this.catalog.albums.iter().position(|x| x.rating_key == open_key) {
                                     this.open_album(ix, cx);
                                 } else if let Some(tracks) = this.offline_tracks(&open_key) {
                                     // The disposable library cache may be missing on first offline launch.

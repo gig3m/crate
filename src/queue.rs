@@ -19,7 +19,7 @@ impl Crate {
     pub(crate) fn level_gain(&self, t: &Track) -> f32 {
         use crate::theme::Leveling;
         let Some(g) = self.gains.get(&t.rating_key) else { return 1.0 };
-        let album_in_order = !self.shuffle && self.now.as_ref().is_some_and(|n| n.context_key.as_deref() == Some(t.album_key.as_str()));
+        let album_in_order = !self.playback.shuffle && self.playback.now.as_ref().is_some_and(|n| n.context_key.as_deref() == Some(t.album_key.as_str()));
         let use_album = match self.leveling {
             Leveling::Off => return 1.0,
             Leveling::Track => false,
@@ -33,7 +33,7 @@ impl Crate {
     /// `prev` is the track played just before `tracks[0]` (None when the
     /// first item starts the engine).
     pub(crate) fn sources(&self, tracks: &[Track], prev: Option<&Track>) -> Vec<Item> {
-        let fade_ms = self.fade_secs.min(12) * 1000;
+        let fade_ms = self.playback.fade_secs.min(12) * 1000;
         tracks
             .iter()
             .enumerate()
@@ -104,17 +104,17 @@ impl Crate {
     /// Bitrate to transcode new streams to: the remote quality setting when
     /// the server address in use isn't local, else 0 (original file).
     pub(crate) fn transcode_kbps(&self) -> u32 {
-        if crate::REMOTE.get().copied().unwrap_or(false) { self.remote_kbps } else { 0 }
+        if crate::REMOTE.get().copied().unwrap_or(false) { self.playback.remote_kbps } else { 0 }
     }
 
     /// Tracks the engine should get starting at queue index `from`: just that
     /// one under repeat-one (it ends, and we replay it), else the rest.
     pub(crate) fn engine_slice(&self, tracks: &[Track], from: usize) -> std::ops::Range<usize> {
-        if self.repeat == Repeat::One {
+        if self.playback.repeat == Repeat::One {
             from..(from + 1).min(tracks.len())
         } else {
             // "Stop after": the engine gets nothing past that track.
-            from..self.stop_after.map(|s| (s + 1).max(from + 1)).unwrap_or(tracks.len()).min(tracks.len())
+            from..self.playback.stop_after.map(|s| (s + 1).max(from + 1)).unwrap_or(tracks.len()).min(tracks.len())
         }
     }
 
@@ -122,7 +122,7 @@ impl Crate {
     /// Retries if the decoder opens a track meanwhile.
     pub(crate) fn sync_upcoming(&mut self) {
         for _ in 0..5 {
-            let Some(started) = self.engine.as_ref().map(|e| e.started()) else { return };
+            let Some(started) = self.playback.engine.as_ref().map(|e| e.started()) else { return };
             if self.hand_over(started) {
                 return;
             }
@@ -132,18 +132,18 @@ impl Crate {
     /// Replace the engine's unopened tracks with `now.tracks` from the point
     /// `started` implies. False if the decoder has moved on (or closed).
     fn hand_over(&mut self, started: usize) -> bool {
-        let (Some(engine), Some(now)) = (self.engine.as_ref(), self.now.as_ref()) else { return true };
+        let (Some(engine), Some(now)) = (self.playback.engine.as_ref(), self.playback.now.as_ref()) else { return true };
         let first = now.start_idx + started;
         if first > now.tracks.len() {
             return true;
         }
         // Repeat-one hands the engine just the current track; if the decoder
         // hasn't opened it yet (started == 0), it's still upcoming.
-        let range = match self.repeat {
+        let range = match self.playback.repeat {
             Repeat::One if started == 0 => first..(first + 1).min(now.tracks.len()),
             Repeat::One => first..first,
             // "Stop after": nothing past that track.
-            _ => first..self.stop_after.map(|s| (s + 1).max(first)).unwrap_or(now.tracks.len()).min(now.tracks.len()),
+            _ => first..self.playback.stop_after.map(|s| (s + 1).max(first)).unwrap_or(now.tracks.len()).min(now.tracks.len()),
         };
         let prev = range.start.checked_sub(1).and_then(|p| now.tracks.get(p));
         let srcs = self.sources(&now.tracks[range.clone()], prev);
@@ -151,7 +151,7 @@ impl Crate {
             return false;
         }
         let end = range.end;
-        if let Some(n) = self.now.as_mut() {
+        if let Some(n) = self.playback.now.as_mut() {
             n.engine_end = end;
         }
         true
@@ -160,8 +160,8 @@ impl Crate {
     /// The first queue index that can still be edited: after the current
     /// track and after anything the decoder has already opened.
     pub(crate) fn first_editable(&self) -> usize {
-        let Some(now) = self.now.as_ref() else { return usize::MAX };
-        let decoded = self.engine.as_ref().map(|e| e.started()).unwrap_or(0);
+        let Some(now) = self.playback.now.as_ref() else { return usize::MAX };
+        let decoded = self.playback.engine.as_ref().map(|e| e.started()).unwrap_or(0);
         (now.idx + 1).max(now.start_idx + decoded)
     }
 
@@ -172,22 +172,22 @@ impl Crate {
     /// is handed the new order and the new stop point together.
     fn edit_upcoming(&mut self, mut f: impl FnMut(&mut crate::Now, usize, &mut Option<usize>) -> bool) -> bool {
         for _ in 0..5 {
-            let started = self.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
+            let started = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
             let first = self.first_editable();
-            let stop_before = self.stop_after;
-            let mut stop = self.stop_after;
-            let Some(now) = self.now.as_mut() else { return false };
+            let stop_before = self.playback.stop_after;
+            let mut stop = self.playback.stop_after;
+            let Some(now) = self.playback.now.as_mut() else { return false };
             let before = (now.tracks.clone(), now.orig_order.clone(), now.engine_end);
             if !f(now, first, &mut stop) {
                 return false;
             }
-            self.stop_after = stop;
+            self.playback.stop_after = stop;
             match started {
                 None => return true,
                 Some(s) if self.hand_over(s) => return true,
                 Some(_) => {
-                    self.stop_after = stop_before;
-                    if let Some(now) = self.now.as_mut() {
+                    self.playback.stop_after = stop_before;
+                    if let Some(now) = self.playback.now.as_mut() {
                         (now.tracks, now.orig_order, now.engine_end) = before;
                     }
                 }
@@ -286,7 +286,7 @@ impl Crate {
     /// Stop after the current track (`album`: after the rest of its album in
     /// the queue); again to cancel.
     pub(crate) fn toggle_stop_after(&mut self, album: bool, cx: &mut Context<Self>) {
-        let Some(now) = self.now.as_ref() else { return };
+        let Some(now) = self.playback.now.as_ref() else { return };
         let idx = now.idx;
         let end = if album {
             let key = now.tracks.get(idx).map(|t| t.album_key.clone()).unwrap_or_default();
@@ -298,12 +298,12 @@ impl Crate {
         } else {
             idx
         };
-        let (was, label) = (self.stop_after, if album { "this album" } else { "this track" });
+        let (was, label) = (self.playback.stop_after, if album { "this album" } else { "this track" });
         // The lit button always cancels, wherever its mark has moved since.
-        self.stop_after = if was.is_some() && self.stop_after_album == album { None } else { Some(end) };
-        self.stop_after_album = album;
+        self.playback.stop_after = if was.is_some() && self.playback.stop_after_album == album { None } else { Some(end) };
+        self.playback.stop_after_album = album;
         self.sync_upcoming();
-        self.say(if self.stop_after.is_some() { format!("Stopping after {label}") } else { "Won't stop early".to_string() });
+        self.say(if self.playback.stop_after.is_some() { format!("Stopping after {label}") } else { "Won't stop early".to_string() });
         cx.notify();
     }
 
@@ -317,13 +317,13 @@ impl Crate {
         }
         let n = tracks.len();
         if std::env::var_os("CRATE_TRACE").is_some() {
-            let st = self.now.as_ref().map(|n| (n.idx, n.tracks.len(), n.finished, n.stopped, n.engine_end));
-            eprintln!("[crate] enqueue {n} next={next} now={st:?} engine={} closed={}", self.engine.is_some(), self.engine.as_ref().is_some_and(|e| e.is_closed()));
+            let st = self.playback.now.as_ref().map(|n| (n.idx, n.tracks.len(), n.finished, n.stopped, n.engine_end));
+            eprintln!("[crate] enqueue {n} next={next} now={st:?} engine={} closed={}", self.playback.engine.is_some(), self.playback.engine.as_ref().is_some_and(|e| e.is_closed()));
         }
         for t in &tracks {
             self.request_thumb(&t.thumb.clone());
         }
-        if self.now.is_none() {
+        if self.playback.now.is_none() {
             self.start_queue(label, None, tracks, 0, cx);
             return;
         }
@@ -333,11 +333,11 @@ impl Crate {
         for _ in 0..5 {
             // A closed engine (its queue ran out) takes no more tracks: treat it
             // as none; the poll loop or the resume below plays what's added.
-            let started = self.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
+            let started = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
             // What the decoder got through, even if it's closed: never insert before that.
-            let decoded = self.engine.as_ref().map(|e| e.started()).unwrap_or(0);
-            let stop0 = self.stop_after;
-            let Some(now) = self.now.as_mut() else { return };
+            let decoded = self.playback.engine.as_ref().map(|e| e.started()).unwrap_or(0);
+            let stop0 = self.playback.stop_after;
+            let Some(now) = self.playback.now.as_mut() else { return };
             let opened = now.start_idx + decoded;
             let at = if next { (now.idx + 1).max(opened) } else { now.tracks.len() }.min(now.tracks.len());
             now.tracks.splice(at..at, tracks.iter().cloned());
@@ -350,7 +350,7 @@ impl Crate {
                 now.engine_end += n;
             }
             // The "stop after" mark stays on its track.
-            self.stop_after = stop0.map(|s| if at <= s { s + n } else { s });
+            self.playback.stop_after = stop0.map(|s| if at <= s { s + n } else { s });
             match started {
                 // No live engine (finished or stopped): nothing to hand over.
                 None => {
@@ -363,8 +363,8 @@ impl Crate {
                 }
                 Some(_) => {
                     // Undo and retry from where the decoder is now.
-                    self.stop_after = stop0;
-                    if let Some(now) = self.now.as_mut() {
+                    self.playback.stop_after = stop0;
+                    if let Some(now) = self.playback.now.as_mut() {
                         now.tracks.drain(at..at + n);
                         now.orig_order.drain(opos..opos + n);
                         if now.engine_end > at + n {
@@ -381,10 +381,10 @@ impl Crate {
         };
         self.status = format!("{} {label}", if next { "Playing next:" } else { "Added to queue:" }).into();
         // The queue already ran out (not stopped): carry on with the new tracks.
-        if let Some(now) = self.now.as_ref()
+        if let Some(now) = self.playback.now.as_ref()
             && now.finished
             && !now.stopped
-            && !self.stop_after.is_some_and(|s| now.engine_end > s)
+            && !self.playback.stop_after.is_some_and(|s| now.engine_end > s)
         {
             let (all, qid) = (now.tracks.clone(), now.queue_id);
             let missing: Vec<String> = self.missing_gains(&all[at.min(all.len())..(at + 50).min(all.len())], 0);
@@ -393,7 +393,7 @@ impl Crate {
             } else {
                 // Leveling: the first new track needs its gain before it starts (bounded).
                 // Pause/Stop cancel the wait (they clear pending_start); Play/Next start at once.
-                self.pending_start = Some(qid);
+                self.playback.pending_start = Some(qid);
                 let rx = crate::plex_call(move |c| async move {
                     tokio::time::timeout(std::time::Duration::from_millis(1500), c.track_gains(missing)).await.map_err(|_| anyhow::anyhow!("timed out"))?
                 });
@@ -405,15 +405,15 @@ impl Crate {
                             Ok(Err(e)) => eprintln!("[crate] loudness: {e:#}"),
                             Err(_) => {}
                         }
-                        let current = this.now.as_ref().is_some_and(|n| n.queue_id == qid);
+                        let current = this.playback.now.as_ref().is_some_and(|n| n.queue_id == qid);
                         // Start only if still waiting (nothing paused, stopped or started it).
-                        let stopped = this.stop_after.is_some_and(|s| this.now.as_ref().is_some_and(|n| n.engine_end > s));
-                        if current && !stopped && this.pending_start == Some(qid) && this.now.as_ref().is_some_and(|n| n.finished && !n.stopped) {
+                        let stopped = this.playback.stop_after.is_some_and(|s| this.playback.now.as_ref().is_some_and(|n| n.engine_end > s));
+                        if current && !stopped && this.playback.pending_start == Some(qid) && this.playback.now.as_ref().is_some_and(|n| n.finished && !n.stopped) {
                             this.play_from(at, 0, cx);
                         }
                         // Either way, while it's the current queue: retune and load the rest.
                         if current {
-                            let all = this.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
+                            let all = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
                             this.sync_upcoming();
                             this.fill_gains(&all, at, cx);
                         }
@@ -424,7 +424,7 @@ impl Crate {
             }
         } else if self.leveling != crate::theme::Leveling::Off {
             // Loudness for the new tracks, then retune the engine's upcoming ones.
-            let all = self.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
+            let all = self.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
             self.fill_gains(&all, at, cx);
         }
         cx.notify();
@@ -434,8 +434,8 @@ impl Crate {
     /// already queued, from another album) right after it. Not on radio (it's
     /// sonic already) or repeat-one, and not after a DJ pick.
     pub(crate) fn guest_dj_tick(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.now.as_ref() else { return };
-        if !self.guest_dj || now.refill.is_some() || self.repeat == Repeat::One || now.finished || now.stopped {
+        let Some(now) = self.playback.now.as_ref() else { return };
+        if !self.guest_dj || now.refill.is_some() || self.playback.repeat == Repeat::One || now.finished || now.stopped {
             return;
         }
         let qid = now.queue_id;
@@ -464,9 +464,9 @@ impl Crate {
             let res = rx.await;
             this.update(cx, |this, cx| {
                 // Still the same track playing in the same, unfinished queue.
-                let live = this.now.as_ref().is_some_and(|n| (n.queue_id, n.idx) == at && !n.finished && !n.stopped);
+                let live = this.playback.now.as_ref().is_some_and(|n| (n.queue_id, n.idx) == at && !n.finished && !n.stopped);
                 let near = match res {
-                    Ok(Ok(near)) if live && this.guest_dj && this.repeat != Repeat::One => near,
+                    Ok(Ok(near)) if live && this.guest_dj && this.playback.repeat != Repeat::One => near,
                     // No pick this time (moved on, toggled off, fetch failed): the
                     // track tries again when it next comes round, not on every poll
                     // while it's still playing.
@@ -493,21 +493,21 @@ impl Crate {
     }
 
     pub(crate) fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
-        self.shuffle = !self.shuffle;
+        self.playback.shuffle = !self.playback.shuffle;
         // The upcoming order is about to change: a stop past the current
         // track no longer points at what was asked for.
         let reshuffled_from = self.first_editable();
-        if self.stop_after.is_some_and(|s| s >= reshuffled_from) {
-            self.stop_after = None;
+        if self.playback.stop_after.is_some_and(|s| s >= reshuffled_from) {
+            self.playback.stop_after = None;
         }
         // Reorder and hand over against the SAME `started`: if the decoder opens a
         // track in between, replace_upcoming fails and we redo it from the new point.
         for _ in 0..5 {
-            let started = self.engine.as_ref().map(|e| e.started());
-            let Some(n) = self.now.as_mut() else { break };
+            let started = self.playback.engine.as_ref().map(|e| e.started());
+            let Some(n) = self.playback.now.as_mut() else { break };
             let from = (n.start_idx + started.unwrap_or(0)).max(n.idx + 1).min(n.tracks.len());
             let before = n.tracks[from..].to_vec();
-            if self.shuffle {
+            if self.playback.shuffle {
                 crate::shuffle(&mut n.tracks[from..]);
             } else {
                 let pos: std::collections::HashMap<&str, usize> =
@@ -520,38 +520,38 @@ impl Crate {
             }
             // The decoder opened a track meanwhile: the engine refused this order,
             // so undo it and rebuild from the new position.
-            if let Some(n) = self.now.as_mut() {
+            if let Some(n) = self.playback.now.as_mut() {
                 n.tracks.truncate(from);
                 n.tracks.extend(before);
             }
         }
-        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.shuffle, repeat: self.repeat });
+        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         cx.notify();
     }
 
     pub(crate) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
-        self.repeat = match self.repeat {
+        self.playback.repeat = match self.playback.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
         };
         self.apply_repeat(cx);
-        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.shuffle, repeat: self.repeat });
+        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         cx.notify();
     }
 
     pub(crate) fn set_modes(&mut self, shuffle: Option<bool>, repeat: Option<Repeat>, cx: &mut Context<Self>) {
         if let Some(r) = repeat {
-            self.repeat = r;
+            self.playback.repeat = r;
             self.apply_repeat(cx);
         }
         if let Some(s) = shuffle
-            && s != self.shuffle
+            && s != self.playback.shuffle
         {
             self.toggle_shuffle(cx);
             return;
         }
-        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.shuffle, repeat: self.repeat });
+        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         cx.notify();
     }
 
@@ -559,12 +559,12 @@ impl Crate {
     /// that's playing: if the decoder has already opened the next one (the
     /// last seconds of a track), restart at the current position instead.
     fn apply_repeat(&mut self, cx: &mut Context<Self>) {
-        if self.repeat == Repeat::One
-            && let (Some(e), Some(n)) = (self.engine.as_ref(), self.now.as_ref())
+        if self.playback.repeat == Repeat::One
+            && let (Some(e), Some(n)) = (self.playback.engine.as_ref(), self.playback.now.as_ref())
             && n.start_idx + e.started() > n.idx + 1
         {
             let (i, ms) = (n.idx, n.elapsed_ms);
-            self.start_paused = n.paused;
+            self.playback.start_paused = n.paused;
             self.play_from(i, ms, cx);
             return;
         }
@@ -574,15 +574,15 @@ impl Crate {
     /// After the engine ran out: repeat-one replays, repeat-all wraps.
     /// Returns true if it started something.
     pub(crate) fn repeat_on_finish(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(n) = self.now.as_ref() else { return false };
+        let Some(n) = self.playback.now.as_ref() else { return false };
         if !n.finished || n.stopped {
             return false;
         }
         // Stopped on purpose ("stop after"): no repeat.
-        if self.stop_after.is_some_and(|s| n.engine_end > s) {
+        if self.playback.stop_after.is_some_and(|s| n.engine_end > s) {
             return false;
         }
-        match self.repeat {
+        match self.playback.repeat {
             Repeat::One => {
                 let i = n.idx;
                 self.play_from(i, 0, cx);

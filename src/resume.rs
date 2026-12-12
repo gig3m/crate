@@ -39,7 +39,7 @@ impl Crate {
         if !enabled() {
             return;
         }
-        let Some(n) = self.now.as_ref() else { return };
+        let Some(n) = self.playback.now.as_ref() else { return };
         if n.tracks.is_empty() {
             return;
         }
@@ -51,7 +51,7 @@ impl Crate {
             elapsed_ms: if n.finished { 0 } else { n.elapsed_ms },
             refill: n.refill.clone(),
             orig_order: n.orig_order.clone(),
-            shuffle: self.shuffle,
+            shuffle: self.playback.shuffle,
         };
         let p = path();
         let res = (|| -> std::io::Result<()> {
@@ -67,7 +67,7 @@ impl Crate {
 
     /// At launch: the last queue, paused where it was left.
     pub(crate) fn restore_resume(&mut self, cx: &mut Context<Self>) {
-        if self.now.is_some() || !enabled() {
+        if self.playback.now.is_some() || !enabled() {
             return;
         }
         let Ok(bytes) = std::fs::read(path()) else { return };
@@ -80,12 +80,12 @@ impl Crate {
         // than seeking to (or past) its end.
         let len = s.tracks[idx].duration_ms;
         let elapsed = if len > 0 && s.elapsed_ms.saturating_add(5000) >= len { 0 } else { s.elapsed_ms };
-        self.shuffle = s.shuffle;
-        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.shuffle, repeat: self.repeat });
+        self.playback.shuffle = s.shuffle;
+        let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         for t in &s.tracks {
             self.request_thumb(&t.thumb.clone());
         }
-        self.queue_seq += 1;
+        self.playback.queue_seq += 1;
         let tracks = s.tracks.clone();
         // A mix's queue: give back its page (the queue as its batch), so
         // "Playing from" still opens it.
@@ -102,7 +102,7 @@ impl Crate {
                 load_gen: 0,
             });
         }
-        self.now = Some(crate::Now::restored(s.context, s.context_key, s.tracks, idx, elapsed, s.refill, s.orig_order, self.queue_seq));
+        self.playback.now = Some(crate::Now::restored(s.context, s.context_key, s.tracks, idx, elapsed, s.refill, s.orig_order, self.playback.queue_seq));
         // Loudness for leveling, fetched in the background like any queue's.
         if self.leveling != crate::theme::Leveling::Off {
             self.fill_gains(&tracks, idx, cx);

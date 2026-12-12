@@ -43,7 +43,7 @@ impl Crate {
             "albums" => {
                 if !self.lib_filters.is_empty() {
                     self.lib_filters.clear();
-                    self.selection.clear();
+                    self.ui.selection.clear();
                     self.naming = None;
                     self.refresh_library(cx);
                 }
@@ -223,7 +223,7 @@ impl Crate {
         };
         let server = self.home.as_ref().map(|h| h.server.to_lowercase()).unwrap_or_else(|| "plex".into());
         // Narrow: the pill keeps the server name, the search box drops its key hint.
-        let narrow = self.content_w < 760.0;
+        let narrow = self.ui.content_w < 760.0;
         div()
             .px(px(PAD_X))
             .pt(px(20.0))
@@ -231,8 +231,8 @@ impl Crate {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(nav_btn("nav-back", "back", !self.back.is_empty(), cx))
-            .child(nav_btn("nav-fwd", "forward", !self.fwd.is_empty(), cx))
+            .child(nav_btn("nav-back", "back", self.navigation.previous().is_some(), cx))
+            .child(nav_btn("nav-fwd", "forward", self.navigation.can_forward(), cx))
             .child(
                 div()
                     .id("search-trigger")

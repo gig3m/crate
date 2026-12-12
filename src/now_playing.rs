@@ -38,7 +38,7 @@ fn day(ts: i64) -> String {
 
 impl Crate {
     pub(crate) fn now_playing_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(n) = self.now.as_ref() else {
+        let Some(n) = self.playback.now.as_ref() else {
             return div().size_full().bg(rgb(t.base)).into_any_element();
         };
         let tr = &n.tracks[n.idx];
@@ -56,20 +56,20 @@ impl Crate {
         // (no jump to the big cover and back).
         let has_lyrics = match detail.as_ref() {
             Some(_) => {
-                self.np_had_lyrics.set(!lyrics.is_empty());
+                self.ui.np_had_lyrics.set(!lyrics.is_empty());
                 !lyrics.is_empty()
             }
             None if self.detail_failed.contains(&tr.rating_key) => {
-                self.np_had_lyrics.set(false);
+                self.ui.np_had_lyrics.set(false);
                 false
             }
-            None => self.np_had_lyrics.get(),
+            None => self.ui.np_had_lyrics.get(),
         };
-        let show_lyrics = self.np_lyrics && has_lyrics;
+        let show_lyrics = self.ui.np_lyrics && has_lyrics;
         let art = if show_lyrics {
             420.0
         } else {
-            let (vw, vh) = self.view_size;
+            let (vw, vh) = self.ui.view_size;
             (vh - 410.0).min(vw - 64.0 - 360.0 - 80.0).clamp(320.0, 680.0).floor()
         };
 
@@ -103,7 +103,7 @@ impl Crate {
                     .hover(|d| d.bg(white(0.14)))
                     .child(icons::icon("down", 18.0, 0xffffff))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.now_playing = false;
+                        this.ui.now_playing = false;
                         cx.notify();
                     })),
             )
@@ -116,7 +116,7 @@ impl Crate {
                     .child({
                         // The source's name opens its page (mix, playlist or album).
                         let (ck, title) = (ck.clone(), n.context.clone());
-                        let opens = ck.starts_with("mix:") || ck.starts_with("playlist:") || self.albums.iter().any(|a| a.rating_key == ck);
+                        let opens = ck.starts_with("mix:") || ck.starts_with("playlist:") || self.catalog.albums.iter().any(|a| a.rating_key == ck);
                         div()
                             .id("np-context")
                             .text_size(px(14.0))
@@ -125,7 +125,7 @@ impl Crate {
                             .child(n.context.clone())
                             .when(opens && !ck.is_empty(), |d| {
                                 d.cursor_pointer().hover(|d| d.underline()).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.now_playing = false;
+                                    this.ui.now_playing = false;
                                     if let Some(id) = ck.strip_prefix("mix:") {
                                         if this.mixes.contains_key(id) && !matches!(&this.view, crate::View::Mix { id: cur } if cur == id) {
                                             this.go(crate::View::Mix { id: id.to_string() });
@@ -133,7 +133,7 @@ impl Crate {
                                     } else if let Some(key) = ck.strip_prefix("playlist:") {
                                         let t = title.strip_suffix(" (shuffled)").unwrap_or(&title).to_string();
                                         this.open_playlist(key.to_string(), t, cx);
-                                    } else if let Some(ix) = this.albums.iter().position(|a| a.rating_key == ck) {
+                                    } else if let Some(ix) = this.catalog.albums.iter().position(|a| a.rating_key == ck) {
                                         this.open_album(ix, cx);
                                     }
                                     cx.notify();
@@ -161,13 +161,13 @@ impl Crate {
                         .text_color(white(0.8))
                         .child("Save as playlist")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let tracks = this.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
+                            let tracks = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
                             this.save_tracks_as_playlist(&tracks, title.clone(), window, cx);
                         })),
                 )
             })
             .when(!lyrics.is_empty(), |d| {
-                let on = self.np_lyrics;
+                let on = self.ui.np_lyrics;
                 d.child(
                     div()
                         .id("np-lyrics")
@@ -185,8 +185,8 @@ impl Crate {
                         .text_color(if on { white(1.0) } else { white(0.66) })
                         .child("Lyrics")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.np_lyrics = !this.np_lyrics;
-                            if let Err(e) = crate::theme::save_lyrics(this.np_lyrics) {
+                            this.ui.np_lyrics = !this.ui.np_lyrics;
+                            if let Err(e) = crate::theme::save_lyrics(this.ui.np_lyrics) {
                                 eprintln!("[settings] couldn't save lyrics choice: {e}");
                             }
                             cx.notify();
@@ -223,11 +223,11 @@ impl Crate {
         };
         // The artist link: the track's own artist when the library has them
         // (compilations, soundtracks), else the album's.
-        let album_artist = || (self.albums.iter().find(|a| a.rating_key == tr.album_key).map(|a| a.artist_key.clone()), tr.album_artist.clone());
+        let album_artist = || (self.catalog.albums.iter().find(|a| a.rating_key == tr.album_key).map(|a| a.artist_key.clone()), tr.album_artist.clone());
         let (ak, an) = if tr.artist == tr.album_artist || tr.album_artist.is_empty() {
             album_artist()
         } else {
-            match self.albums.iter().find(|a| a.artist == tr.artist && !a.artist_key.is_empty()) {
+            match self.catalog.albums.iter().find(|a| a.artist == tr.artist && !a.artist_key.is_empty()) {
                 Some(a) => (Some(a.artist_key.clone()), tr.artist.clone()),
                 None => album_artist(),
             }
@@ -261,7 +261,7 @@ impl Crate {
                                     .child(tr.artist.clone())
                                     .when_some(ak, |d, ak| {
                                         d.cursor_pointer().hover(|d| d.underline()).on_click(cx.listener(move |this, _, _, cx| {
-                                            this.now_playing = false;
+                                            this.ui.now_playing = false;
                                             this.open_artist(ak.clone(), an.clone(), cx);
                                         }))
                                     }),
@@ -288,7 +288,7 @@ impl Crate {
                     .justify_center()
                     .gap(px(26.0))
                     .child(
-                        btn("np-shuffle", "shuffle", 20.0, if self.shuffle { rgb(t.accent).into() } else { white(0.45) }, None)
+                        btn("np-shuffle", "shuffle", 20.0, if self.playback.shuffle { rgb(t.accent).into() } else { white(0.45) }, None)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))),
                     )
@@ -309,7 +309,7 @@ impl Crate {
                     )
                     .child(btn("np-next", "next", 26.0, white(1.0), Some(Transport::Next)))
                     .child({
-                        let rep = self.repeat;
+                        let rep = self.playback.repeat;
                         btn("np-repeat", "repeat", 20.0, if rep != crate::queue::Repeat::Off { rgb(t.accent).into() } else { white(0.45) }, None)
                             .relative()
                             .cursor_pointer()
@@ -388,7 +388,7 @@ impl Crate {
         // Right: Queue / Signal path / Track info.
         let tabs = div().flex().gap(px(4.0)).p(px(4.0)).rounded(px(10.0)).bg(white(0.06)).children(
             ["Queue", "Signal path", "Track info"].iter().enumerate().map(|(i, label)| {
-                let on = self.np_tab == i;
+                let on = self.ui.np_tab == i;
                 div()
                     .id(("np-tab", i))
                     .flex_1()
@@ -404,12 +404,12 @@ impl Crate {
                     .cursor_pointer()
                     .child(*label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.np_tab = i;
+                        this.ui.np_tab = i;
                         cx.notify();
                     }))
             }),
         );
-        let panel_body = match self.np_tab {
+        let panel_body = match self.ui.np_tab {
             0 => {
                 let in_mix = ck.starts_with("mix:");
                 let radio = n.refill.is_some() && !in_mix;
@@ -541,7 +541,7 @@ impl Crate {
                 // Reported by the engine for this playback: what's actually audible.
                 let level = n.level.get(&n.idx).copied().unwrap_or(1.0);
                 let eq_on = self.eq_gains().iter().any(|&g| g != 0.0);
-                let bitperfect = native && self.volume >= 1.0 && level == 1.0 && !eq_on && tx.is_none();
+                let bitperfect = native && self.playback.volume >= 1.0 && level == 1.0 && !eq_on && tx.is_none();
                 let output = match fmt {
                     Some((rate, _)) if n.graph_rate == rate => format!("PipeWire · {} kHz matched", khz(rate)),
                     Some((rate, _)) if n.graph_rate > 0 => format!("PipeWire resamples {} → {} kHz", khz(rate), khz(n.graph_rate)),
@@ -571,8 +571,8 @@ impl Crate {
                     ),
                     (
                         "Volume",
-                        if self.volume >= 1.0 { "100% · stream samples untouched".into() } else { format!("{:.0}% · PipeWire software volume (not bit-perfect)", self.volume * 100.0) },
-                        self.volume >= 1.0,
+                        if self.playback.volume >= 1.0 { "100% · stream samples untouched".into() } else { format!("{:.0}% · PipeWire software volume (not bit-perfect)", self.playback.volume * 100.0) },
+                        self.playback.volume >= 1.0,
                     ),
                     ("Output", output, native),
                 ];

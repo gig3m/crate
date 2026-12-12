@@ -48,14 +48,14 @@ impl Crate {
 
     /// Play a playlist from the top (first 500 tracks).
     pub(crate) fn play_playlist(&mut self, key: String, title: String, cx: &mut Context<Self>) {
-        self.play_intent += 1;
-        let intent = self.play_intent;
+        self.playback.play_intent += 1;
+        let intent = self.playback.play_intent;
         let ck = format!("playlist:{key}");
         let rx = crate::plex_call(move |c| async move { c.playlist_tracks(&key, 500).await });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             this.update(cx, |this, cx| match res {
-                _ if this.play_intent != intent => {}
+                _ if this.playback.play_intent != intent => {}
                 Ok(Ok(tracks)) if !tracks.is_empty() => this.start_queue(title, Some(ck), tracks, 0, cx),
                 Ok(Ok(_)) => this.status = format!("{title} is empty").into(),
                 Ok(Err(e)) => this.status = format!("{title}: {e:#}").into(),
@@ -102,15 +102,15 @@ impl Crate {
             .flex()
             .gap(px(24.0))
             // Very narrow: the cover above the text.
-            .when(self.content_w < 440.0, |d| d.flex_col().items_start())
-            .when(self.content_w >= 440.0, |d| d.items_end())
+            .when(self.ui.content_w < 440.0, |d| d.flex_col().items_start())
+            .when(self.ui.content_w >= 440.0, |d| d.items_end())
             .bg(bg)
             .border_1()
             .border_color(rgb(t.border));
         match last {
             Some((album, at)) => {
-                let ix = self.albums.iter().position(|a| a.rating_key == album.rating_key);
-                let art = if self.content_w < 560.0 { 112.0 } else { 168.0 };
+                let ix = self.catalog.albums.iter().position(|a| a.rating_key == album.rating_key);
+                let art = if self.ui.content_w < 560.0 { 112.0 } else { 168.0 };
                 hero = hero.child(div().flex_none().shadow_lg().child(self.cover(&album.thumb, art, 6.0, t))).child(
                     div()
                         .flex_1()
@@ -260,14 +260,14 @@ impl Crate {
                 let (title, desc, covers): (String, String, Vec<(String, String)>) = match &m {
                     Mix::Artist(key, name) => {
                         let mut covers: Vec<(String, String)> =
-                            self.albums.iter().filter(|a| a.artist_key == *key).take(4).map(|a| (a.thumb.clone(), a.rating_key.clone())).collect();
+                            self.catalog.albums.iter().filter(|a| a.artist_key == *key).take(4).map(|a| (a.thumb.clone(), a.rating_key.clone())).collect();
                         // Fill with the sonically similar artists' covers, then marks.
                         if let Some(Some(sim)) = self.sonic_artists.get(key) {
                             for s in sim {
                                 if covers.len() >= 4 {
                                     break;
                                 }
-                                if let Some(a) = self.albums.iter().find(|a| a.artist_key == s.0) {
+                                if let Some(a) = self.catalog.albums.iter().find(|a| a.artist_key == s.0) {
                                     covers.push((a.thumb.clone(), a.rating_key.clone()));
                                 }
                             }
@@ -367,7 +367,7 @@ impl Crate {
             .flex_col()
             .gap(px(36.0));
         let Some(home) = self.home.as_ref() else {
-            let Some(err) = self.home_error.clone() else {
+            let Some(err) = self.refresh.error.clone() else {
                 return col.child(div().text_color(rgb(t.muted)).child("Loading…")).into_any_element();
             };
             // Couldn't reach the server: say so, keep retrying, offer Retry now.
@@ -383,7 +383,7 @@ impl Crate {
                         } else {
                             err
                         }))
-                        .child(div().text_size(px(13.0)).text_color(rgb(t.muted)).child(if self.home_loading { "Trying again…" } else { "Crate keeps trying in the background." }))
+                        .child(div().text_size(px(13.0)).text_color(rgb(t.muted)).child(if self.refresh.loading { "Trying again…" } else { "Crate keeps trying in the background." }))
                         .child(
                             div()
                                 .id("home-retry")
@@ -408,7 +408,7 @@ impl Crate {
 
         // Hero + the two radio cards.
         let library_radio = Self::library_radio(home);
-        let wide = self.content_w >= 900.0;
+        let wide = self.ui.content_w >= 900.0;
         let right = div()
             .flex()
             .gap(px(16.0))
@@ -531,7 +531,7 @@ impl Crate {
             .gap(px(14.0))
             .child(Self::section_head("Stations", Some(all_stations), t))
             .child({
-                let per_row = match self.content_w {
+                let per_row = match self.ui.content_w {
                     w if w < 440.0 => 1,
                     w if w < 760.0 => 2,
                     _ => 4,
@@ -624,11 +624,11 @@ impl Crate {
 
     /// Home grids: six columns at the canvas width, fewer when narrow.
     fn home_cols(&self) -> usize {
-        let w = self.content_w;
+        let w = self.ui.content_w;
         ((w + 20.0) / (150.0 + 20.0)).floor().clamp(2.0, 6.0) as usize
     }
 
     fn home_card_w(&self, cols: usize) -> f32 {
-        ((self.content_w - 20.0 * (cols as f32 - 1.0)) / cols as f32).floor()
+        ((self.ui.content_w - 20.0 * (cols as f32 - 1.0)) / cols as f32).floor()
     }
 }
