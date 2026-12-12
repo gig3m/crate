@@ -85,6 +85,7 @@ pub(crate) struct UiState {
     /// Command palette (Ctrl K) open, selected row, scope chip.
     pub(crate) palette: bool,
     pub(crate) pal_sel: usize,
+    pub(crate) pal_navigated: bool,
     pub(crate) pal_scope: usize,
     /// Keyboard cursor (j/k) in the current list: an Albums cell or a track index.
     pub(crate) cursor: Option<usize>,
@@ -108,6 +109,7 @@ impl UiState {
             selection: Vec::new(),
             palette: false,
             pal_sel: 0,
+            pal_navigated: false,
             pal_scope: 0,
             cursor: None,
             compact: false,

@@ -47,6 +47,7 @@ impl Services {
         remote: bool,
         transport_tx: mpsc::UnboundedSender<Transport>,
         transport_rx: mpsc::UnboundedReceiver<Transport>,
+        library: plex::LibraryCache,
     ) -> Self {
         let _ = REMOTE.set(remote);
         let _ = SECTION.set(section.clone());
@@ -54,7 +55,7 @@ impl Services {
         let _ = mpris.send(Update::Volume(theme::saved_volume() as f64));
         let plex = (client.base.clone(), client.token.clone());
         let _ = PLEX.set((rt.handle().clone(), client.clone()));
-        let channels = plex::start(rt, client, section);
+        let channels = plex::start(rt, client, section, library);
         Self { channels, plex, transport_rx, mpris }
     }
 }

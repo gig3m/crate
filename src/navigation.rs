@@ -296,11 +296,11 @@ mod tests {
         h.fwd.extend([page(1), page(2)]);
         let mut current = page(2);
         let mut catalog = Catalog::new(0, tokio::sync::mpsc::unbounded_channel().0);
-        catalog.albums = vec![album("a"), album("b"), album("c")];
-        catalog.order = Some(vec![2, 1, 0]);
+        catalog.albums = vec![album("a"), album("b"), album("c")].into();
+        catalog.set_order(Some(vec![2, 1, 0]));
         let new = vec![album("c"), album("a")];
         assert!(catalog.replace(new, &mut h, &mut current));
-        assert_eq!(catalog.order, Some(vec![0, 1]));
+        assert_eq!(catalog.order(), Some([0, 1].as_slice()));
         assert!(matches!(current, View::Album { ix: 0, .. }));
         assert!(matches!(h.back.as_slice(), [View::Album { ix: 1, .. }, View::Home]));
         assert!(matches!(h.fwd.as_slice(), [View::Album { ix: 0, .. }]));

@@ -3,6 +3,7 @@ mod cache;
 mod client;
 mod home;
 mod library;
+mod library_sync;
 mod playlists;
 mod runtime;
 
@@ -11,6 +12,7 @@ pub use client::{Client, client_id, unreachable};
 pub use home::{Home, HubItem};
 pub use library::{AlbumDetail, ArtistInfo, HistoryItem, SearchHit, TrackDetail};
 pub use playlists::{Playlist, PlaylistDetail};
+pub(crate) use library_sync::{AlbumResult, LibraryCache};
 pub(crate) use runtime::{Channels, start};
 pub use runtime::{ArtRequest, ArtResult, ArtistRequest, SearchRequest, TracksRequest};
 

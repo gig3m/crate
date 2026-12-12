@@ -95,6 +95,29 @@ remain stored per server.
 If Crate can't verify the server at startup, it opens offline. Restart Crate
 when the server is reachable to reconnect.
 
+## Library refresh and offline files
+
+Crate shows the cached catalog while fetching updates from Plex. Once the
+catalog is ten minutes old, returning to Crate or opening Albums or Artists
+triggers a background refresh. A failed refresh leaves the current list in place.
+
+On the Offline page, choose **Check files** when downloads are idle to find
+missing or empty files. Choose **Retry** on an affected album to download
+missing tracks. If you reconnect a drive, run **Check files** again to
+recognize restored files. The check does not decode audio or verify checksums.
+
+## Search
+
+Press **Ctrl K** to search cached album titles and artist names as you type.
+Start with `@` to search artists only. Queries of four or more characters
+also match a name or word with a single typo, including swapped letters.
+While Plex is still searching, use an arrow key to select a possible match
+before pressing Enter, or click the match directly.
+
+Plex adds more results, including tracks, when it responds. If Plex is
+unreachable, you can still search a previously loaded catalog. Offline
+playback requires a local copy of the music.
+
 ## Keys
 
 | Key | Action |

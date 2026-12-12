@@ -77,39 +77,49 @@ impl Crate {
             self.naming = None;
             self.ui.refocus = true;
         }
-        self.lib_gen += 1;
         self.scroll = gpui::UniformListScrollHandle::new();
         self.ui.cursor = None;
+        self.refresh_library_order(cx);
+    }
+
+    /// A background refresh reuses the scroll handle. Only an explicit
+    /// change to the sort or filters should move the grid to the top.
+    pub(crate) fn refresh_library_order(&mut self, cx: &mut Context<Self>) {
+        self.lib_gen += 1;
         if self.lib_sort == LibSort::Added && self.lib_filters.is_empty() {
-            self.catalog.order = None;
+            self.catalog.set_order(None);
             cx.notify();
             return;
         }
+        self.catalog.order_request_started();
         let gen_id = self.lib_gen;
         let section = crate::section();
         let query = self.lib_filters.iter().map(|f| f.query.as_str()).chain(std::iter::once(self.lib_sort.param())).collect::<Vec<_>>().join("&");
         let rx = crate::plex_call(move |c| async move { c.album_keys_where(&section, &query).await });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                this.update(cx, |this, cx| {
-                    if this.lib_gen != gen_id {
-                        return;
-                    }
-                    match res {
-                        Ok(keys) => {
-                            let pos: std::collections::HashMap<&str, usize> =
-                                this.catalog.albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
-                            let view = keys.iter().filter_map(|k| pos.get(k.as_str()).copied()).collect();
-                            this.catalog.order = Some(view);
-                            // The order changed under the cursor.
+            let res = rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("album order request stopped")));
+            this.update(cx, |this, cx| {
+                if this.lib_gen != gen_id {
+                    return;
+                }
+                match res {
+                    Ok(keys) => {
+                        let pos: std::collections::HashMap<&str, usize> =
+                            this.catalog.albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
+                        let view = keys.iter().filter_map(|k| pos.get(k.as_str()).copied()).collect();
+                        this.catalog.set_order(Some(view));
+                        if matches!(this.view, crate::View::Library) {
                             this.ui.cursor = None;
                         }
-                        Err(e) => this.status = format!("Library: {e:#}").into(),
                     }
-                    cx.notify();
-                })
-                .ok();
-            }
+                    Err(e) => {
+                        this.catalog.order_request_failed();
+                        this.status = format!("Library: {e:#}").into();
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -228,7 +238,7 @@ impl Crate {
             })
             .collect();
 
-        let count = match &self.catalog.order {
+        let count = match self.catalog.order() {
             Some(v) if !self.lib_filters.is_empty() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums.len())),
             _ => format!("{} albums", thousands(self.catalog.albums.len())),
         };
@@ -309,20 +319,7 @@ impl Crate {
             LibSort::Title => false,
             _ => return None,
         };
-        let order: Vec<usize> = match &self.catalog.order {
-            Some(v) => v.clone(),
-            None => (0..self.catalog.albums.len()).collect(),
-        };
-        let bucket = |ix: usize| -> char {
-            let Some(a) = self.catalog.albums.get(ix) else { return '#' };
-            let s = if by_artist { &a.artist } else { &a.title };
-            let c = s.trim_start_matches("The ").chars().next().unwrap_or('#').to_ascii_uppercase();
-            if c.is_ascii_alphabetic() { c } else { '#' }
-        };
-        let mut first: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
-        for (cell, &ix) in order.iter().enumerate() {
-            first.entry(bucket(ix)).or_insert(cell);
-        }
+        let first = self.catalog.letters(by_artist);
         let cols = self.cols.max(1);
         let letters = std::iter::once('#').chain('A'..='Z');
         Some(

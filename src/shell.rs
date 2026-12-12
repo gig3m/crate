@@ -56,6 +56,9 @@ impl Crate {
             (View::Soon(a), View::Soon(b)) => a == b,
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         };
+        if matches!(id, "albums" | "artists") {
+            self.refresh_stale_catalog();
+        }
         if id == "stations" {
             self.refresh_sonic_progress(cx);
         }

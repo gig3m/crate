@@ -303,14 +303,14 @@ impl Crate {
 
     pub(crate) fn offline_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::offline::fmt_bytes;
-        let albums = self.offline.index.albums.clone();
-        let sizes: Vec<u64> = albums.iter().map(|a| a.bytes).collect();
-        let total: u64 = sizes.iter().sum();
+        let albums = &self.offline.index.albums;
+        let total: u64 = albums.iter().map(|a| a.bytes).sum();
         let rows: Vec<_> = albums
-            .into_iter()
-            .zip(sizes)
+            .iter()
             .enumerate()
-            .map(|(i, (a, size))| {
+            .map(|(i, a)| {
+                let size = a.bytes;
+                let title = a.title.clone();
                 let job = self.offline.job.as_ref().filter(|j| j.key == a.key);
                 let queued = self.offline.queue.contains(&a.key);
                 let state = match job {
@@ -349,7 +349,7 @@ impl Crate {
                                     this.open_album(ix, cx);
                                 } else if let Some(tracks) = this.offline_tracks(&open_key) {
                                     // The disposable library cache may be missing on first offline launch.
-                                    this.start_queue(a.title.clone(), Some(open_key.clone()), tracks, 0, cx);
+                                    this.start_queue(title.clone(), Some(open_key.clone()), tracks, 0, cx);
                                 } else {
                                     this.say("No tracks from this album are available offline");
                                     cx.notify();
@@ -403,7 +403,9 @@ impl Crate {
                     )
             })
             .collect();
-        let n = self.offline.index.albums.len();
+        let n = albums.len();
+        let checking = self.offline.checking;
+        let can_check = self.offline.job.is_none() && self.offline.queue.is_empty() && albums.iter().any(|a| a.can_check());
         div()
             .id("offline")
             .flex_1()
@@ -411,7 +413,21 @@ impl Crate {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .child(title("Offline", format!("{n} albums · {} on disk", fmt_bytes(total)), t))
+            .child(title("Offline", format!("{n} albums · {} on disk", fmt_bytes(total)), t)
+                .when(checking || can_check, |d| d.child(
+                    div()
+                        .id("check-offline")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .text_size(px(12.0))
+                        .text_color(rgb(t.text2))
+                        .child(if checking { "Checking files…" } else { "Check files" })
+                        .when(!checking, |d| d.cursor_pointer().hover(|d| d.bg(rgb(t.raised)))
+                            .on_click(cx.listener(|this, _, _, cx| this.check_offline(cx))))
+                )))
             .when(n == 0, |d| {
                 d.child(
                     div()

@@ -19,6 +19,17 @@ pub(crate) enum Item {
     Command(PalCmd),
 }
 
+impl Item {
+    pub(crate) fn same_result(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Hit(a), Self::Hit(b)) => a.kind == b.kind && a.rating_key == b.rating_key,
+            (Self::Playlist(a), Self::Playlist(b)) => a.rating_key == b.rating_key,
+            (Self::Radio(a, _), Self::Radio(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// `>` commands (canvas: "> commands").
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PalCmd {
@@ -79,10 +90,23 @@ pub(crate) fn split_prefix(q: &str) -> (Option<char>, &str) {
     }
 }
 
+// A tentative match isn't selected yet. The first arrow accepts it
+// instead of moving past it to the next result or the radio action.
+fn arrow_selection(current: usize, count: usize, down: bool, tentative: bool) -> usize {
+    if tentative {
+        current
+    } else if down {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
+    }
+}
+
 impl Crate {
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.palette = true;
         self.ui.pal_sel = 0;
+        self.ui.pal_navigated = false;
         self.focus_search(window, cx);
         cx.notify();
     }
@@ -269,6 +293,9 @@ impl Crate {
     pub(crate) fn palette_radio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.palette_items();
         let pick = items.get(self.ui.pal_sel).or(items.first()).map(|(_, i)| i.clone());
+        if pick.as_ref().is_some_and(|item| self.results.provisional(item, self.ui.pal_navigated)) {
+            return;
+        }
         if let Some(Item::Hit(h)) = pick
             && (h.kind == "artist" || h.kind == "album")
         {
@@ -279,10 +306,19 @@ impl Crate {
     fn palette_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.palette_items();
         let n = items.len();
+        let tentative = items.get(self.ui.pal_sel).is_some_and(|(_, item)| self.results.provisional(item, self.ui.pal_navigated));
+        if tentative && matches!(ev.keystroke.key.as_str(), "enter" | "right") {
+            if ev.keystroke.key == "enter" {
+                cx.stop_propagation();
+            }
+            return;
+        }
         match ev.keystroke.key.as_str() {
             "escape" => self.close_palette(window, cx),
-            "down" if n > 0 => self.ui.pal_sel = (self.ui.pal_sel + 1) % n,
-            "up" if n > 0 => self.ui.pal_sel = (self.ui.pal_sel + n - 1) % n,
+            "up" | "down" if n > 0 => {
+                self.ui.pal_sel = arrow_selection(self.ui.pal_sel, n, ev.keystroke.key == "down", tentative);
+                self.ui.pal_navigated = true;
+            }
             "enter" if ev.keystroke.modifiers.shift || ev.keystroke.modifiers.control => {
                 // Shift+Enter play next, Ctrl+Enter add to queue (canvas).
                 if let Some((_, it)) = items.into_iter().nth(self.ui.pal_sel) {
@@ -338,6 +374,8 @@ impl Crate {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ui.pal_scope = i;
                     this.ui.pal_sel = 0;
+                    this.ui.pal_navigated = false;
+                    this.request_search_art();
                     cx.notify();
                 }))
         }));
@@ -361,7 +399,7 @@ impl Crate {
                 (Some('#'), _) if self.home.is_none() => "Loading genres…",
                 (Some('#'), _) => "No genre, mood or decade matches",
                 (Some('>'), _) => "No command matches",
-                _ if !self.results.pending => "No results",
+                _ if !self.results.searching() => "No results",
                 _ => "Searching…",
             };
             body = body.child(div().px(px(12.0)).py(px(16.0)).text_size(px(14.0)).text_color(rgb(t.muted)).child(msg));
@@ -381,7 +419,8 @@ impl Crate {
                         .child(section.to_uppercase()),
                 );
             }
-            let on = i == sel;
+            let tentative = i == sel && self.results.provisional(&item, self.ui.pal_navigated);
+            let on = i == sel && !tentative;
             let top = section == "Top result";
             let (thumb, round, title, sub, right): (String, f32, String, String, String) = match &item {
                 Item::Hit(h) => {
@@ -390,14 +429,18 @@ impl Crate {
                         "album" => "Album",
                         _ => "Track",
                     };
-                    let sub = if top && !h.subtitle.is_empty() && h.subtitle != kind {
+                    let sub = if top && h.kind == "album" && h.subtitle.starts_with("Album · ") {
+                        h.subtitle.clone()
+                    } else if top && !h.subtitle.is_empty() && h.subtitle != kind {
                         format!("{kind} · {}", h.subtitle)
                     } else if top {
                         kind.into()
                     } else {
                         h.subtitle.clone()
                     };
-                    let right = if top {
+                    let right = if tentative {
+                        "Possible match · ↑↓ select".into()
+                    } else if top {
                         match h.kind.as_str() {
                             "track" => "Enter play".into(),
                             "artist" => "Enter open · Tab radio".into(),
@@ -523,5 +566,21 @@ impl Crate {
                     .child(foot),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arrow_selection;
+
+    #[test]
+    fn first_arrow_selects_the_suggestion_before_radio() {
+        for down in [true, false] {
+            assert_eq!(arrow_selection(0, 2, down, true), 0);
+            assert_eq!(arrow_selection(0, 2, down, false), 1);
+            assert_eq!(arrow_selection(1, 2, down, false), 0);
+        }
+        assert_eq!(arrow_selection(0, 3, false, false), 2);
+        assert_eq!(arrow_selection(0, 3, true, false), 1);
     }
 }

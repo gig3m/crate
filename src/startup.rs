@@ -219,6 +219,7 @@ pub(crate) fn run() {
     // Offline files are scoped by the address the account was saved with,
     // not whichever one answers this session.
     account::init_scope(&acct);
+    let library = plex::LibraryCache::preload(rt.handle());
     let saved_url = acct.url.clone();
     startup_mark("account loaded");
     let acct = rt.block_on(account::ensure_reachable(acct));
@@ -244,7 +245,7 @@ pub(crate) fn run() {
     if std::env::var_os("CRATE_TRACE").is_some() {
         eprintln!("[crate] {} -> {}", acct.url, if remote { "remote" } else { "local" });
     }
-    let services = Services::start(rt, plex::Client::new(base, token), section, remote, transport_tx, transport_rx);
+    let services = Services::start(rt, plex::Client::new(base, token), section, remote, transport_tx, transport_rx, library);
     open_player(services);
 }
 
@@ -268,8 +269,11 @@ fn restore_session(window: &mut Window, cx: &mut Context<Crate>, services: Servi
     // Home goes stale in a long session: refresh it when the
     // window comes back after ten minutes or more.
     cx.observe_window_activation(window, |this: &mut Crate, window, cx| {
-        if window.is_window_active() && this.refresh.due() {
-            this.load_home(cx);
+        if window.is_window_active() {
+            this.refresh_stale_catalog();
+            if this.refresh.due() {
+                this.load_home(cx);
+            }
         }
     })
     .detach();

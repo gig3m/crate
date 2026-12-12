@@ -124,28 +124,62 @@ pub struct ArtistInfo {
     pub blur: Option<[u32; 4]>,
     pub plays: u64,
 }
+
+// Only unpaged album listings require completeness. Other Plex responses
+// intentionally contain a subset of the available metadata.
+#[derive(serde::Deserialize)]
+struct ListingEnvelope {
+    #[serde(rename = "MediaContainer")]
+    listing: Listing,
+}
+
+#[derive(serde::Deserialize)]
+struct Listing {
+    #[serde(rename = "Metadata")]
+    metadata: Option<Vec<Meta>>,
+    size: Option<serde_json::Value>,
+    #[serde(rename = "totalSize")]
+    total: Option<serde_json::Value>,
+    offset: Option<serde_json::Value>,
+}
+
+fn complete_listing(bytes: &[u8]) -> anyhow::Result<Vec<Meta>> {
+    fn count(value: serde_json::Value) -> anyhow::Result<u64> {
+        value.as_u64().or_else(|| value.as_str()?.parse().ok()).context("invalid album count or offset")
+    }
+    let ListingEnvelope { listing } = serde_json::from_slice(bytes)?;
+    let size = listing.size.map(count).transpose()?;
+    let total = listing.total.map(count).transpose()?;
+    let offset = listing.offset.map(count).transpose()?.unwrap_or(0);
+    anyhow::ensure!(offset == 0, "album list starts at offset {offset}");
+    // Plex can omit Metadata for an explicitly empty result.
+    anyhow::ensure!(listing.metadata.is_some() || size == Some(0) || total == Some(0), "missing album list");
+    let albums = listing.metadata.unwrap_or_default();
+    for expected in [size, total].into_iter().flatten() {
+        anyhow::ensure!(expected == albums.len() as u64, "expected {expected} albums, got {}", albums.len());
+    }
+    let mut keys = std::collections::HashSet::with_capacity(albums.len());
+    for album in &albums {
+        anyhow::ensure!(!album.rating_key.trim().is_empty() && keys.insert(&album.rating_key), "missing or duplicate album key");
+    }
+    Ok(albums)
+}
+
 impl Client {
+    async fn album_listing(&self, section: &str, filter: &str) -> anyhow::Result<Vec<Meta>> {
+        // The whole library in one response: several MB, so a slow remote link gets five minutes.
+        let res = self.get_within(&format!("/library/sections/{section}/all?type=9&{filter}"), std::time::Duration::from_secs(300)).await?;
+        anyhow::ensure!(res.status() == reqwest::StatusCode::OK, "unexpected album response: {}", res.status());
+        complete_listing(&res.bytes().await?).context("decoding album listing")
+    }
+
     pub async fn albums(&self, section: &str) -> anyhow::Result<Vec<Album>> {
-        let env: Envelope = self
-            // The whole library in one response: several MB, so a slow
-            // remote link gets five minutes.
-            .get_within(&format!("/library/sections/{section}/all?type=9&sort=addedAt:desc"), std::time::Duration::from_secs(300))
-            .await?
-            .json()
-            .await
-            .context("decoding albums")?;
-        Ok(env.mc.metadata.into_iter().map(Meta::into_album).collect())
+        Ok(self.album_listing(section, "sort=addedAt:desc").await?.into_iter().map(Meta::into_album).collect())
     }
 
     /// Album rating keys matching a library filter, e.g. `decade=1990` or `mood=17889`.
     pub async fn album_keys_where(&self, section: &str, filter: &str) -> anyhow::Result<Vec<String>> {
-        let env: Envelope = self
-            .get_within(&format!("/library/sections/{section}/all?type=9&{filter}"), std::time::Duration::from_secs(300))
-            .await?
-            .json()
-            .await
-            .context("filter")?;
-        Ok(env.mc.metadata.into_iter().map(|m| m.rating_key).collect())
+        Ok(self.album_listing(section, filter).await?.into_iter().map(|m| m.rating_key).collect())
     }
 
     pub async fn tracks(&self, album_key: &str) -> anyhow::Result<Vec<Track>> {
@@ -782,5 +816,38 @@ mod format_tests {
         assert_eq!(short_format("dsd_lsbf", Some(1), Some(352_800)), "DSD");
         assert_eq!(short_format("flac", Some(24), None), "FLAC");
         assert_eq!(short_format("flac", Some(24), Some(22_050)), "24/22");
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_catalog_is_not_a_new_library() {
+        for body in [
+            r#"{}"#,
+            r#"{"size":1}"#,
+            r#"{"size":"invalid","Metadata":[]}"#,
+            r#"{"size":0,"totalSize":1}"#,
+            r#"{"size":2,"Metadata":[{"ratingKey":"1","title":"A"}]}"#,
+            r#"{"totalSize":2,"size":1,"Metadata":[{"ratingKey":"1","title":"A"}]}"#,
+            r#"{"offset":1,"Metadata":[{"ratingKey":"1","title":"A"}]}"#,
+            r#"{"Metadata":[{"title":"missing key"}]}"#,
+            r#"{"Metadata":[{"ratingKey":"1","title":"A"},{"ratingKey":"1","title":"B"}]}"#,
+        ] {
+            let bytes = format!(r#"{{"MediaContainer":{body}}}"#);
+            assert!(complete_listing(bytes.as_bytes()).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn explicit_empty_and_complete_catalogs_are_valid() {
+        for body in [r#"{"size":0}"#, r#"{"Metadata":[]}"#, r#"{"totalSize":"0"}"#] {
+            let bytes = format!(r#"{{"MediaContainer":{body}}}"#);
+            assert!(complete_listing(bytes.as_bytes()).unwrap().is_empty());
+        }
+        let bytes = br#"{"MediaContainer":{"size":"1","totalSize":1,"offset":0,"Metadata":[{"ratingKey":"1","title":"New"}]}}"#;
+        assert_eq!(complete_listing(bytes).unwrap()[0].title, "New");
     }
 }

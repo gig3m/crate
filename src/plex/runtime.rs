@@ -1,8 +1,7 @@
 //! Tokio workers. Track requests stay ordered, independent reads can overlap.
 use super::{
-    Album, ArtistInfo, Client, SearchHit, Track,
+    AlbumResult, ArtistInfo, Client, LibraryCache, SearchHit, Track,
     cache::{art_cache_path, write_atomic},
-    cache_dir,
 };
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -19,6 +18,15 @@ pub struct TracksRequest {
 pub struct SearchRequest {
     pub query: String,
     pub reply: oneshot::Sender<anyhow::Result<Vec<SearchHit>>>,
+}
+
+// Stop polling the HTTP request when the palette moves on or closes.
+async fn answer_search(mut reply: oneshot::Sender<anyhow::Result<Vec<SearchHit>>>, search: impl Future<Output = anyhow::Result<Vec<SearchHit>>>) {
+    tokio::select! {
+        biased;
+        _ = reply.closed() => {}
+        result = search => { let _ = reply.send(result); }
+    }
 }
 
 pub struct ArtistRequest {
@@ -42,8 +50,6 @@ pub(crate) struct Channels {
     pub(crate) library_tx: mpsc::UnboundedSender<()>,
 }
 
-type AlbumResult = (&'static str, anyhow::Result<Vec<Album>>);
-
 struct Workers {
     albums_tx: mpsc::UnboundedSender<AlbumResult>,
     art_rx: mpsc::UnboundedReceiver<ArtRequest>,
@@ -54,7 +60,7 @@ struct Workers {
     reload_rx: mpsc::UnboundedReceiver<()>,
 }
 
-pub(crate) fn start(rt: tokio::runtime::Runtime, client: Client, section: String) -> Channels {
+pub(crate) fn start(rt: tokio::runtime::Runtime, client: Client, section: String, library: LibraryCache) -> Channels {
     let (art_tx, requests) = mpsc::unbounded_channel();
     let (results, art_rx) = mpsc::unbounded_channel();
     let (albums_tx, albums_rx) = mpsc::unbounded_channel();
@@ -63,12 +69,12 @@ pub(crate) fn start(rt: tokio::runtime::Runtime, client: Client, section: String
     let (artist_tx, artist_rx) = mpsc::unbounded_channel();
     let (library_tx, reload_rx) = mpsc::unbounded_channel();
     let workers = Workers { albums_tx, art_rx: requests, art_tx: results, tracks_rx, search_rx, artist_rx, reload_rx };
-    std::thread::Builder::new().name("tokio".into()).spawn(move || rt.block_on(run(client, section, workers))).unwrap();
+    std::thread::Builder::new().name("tokio".into()).spawn(move || rt.block_on(run(client, section, workers, library))).unwrap();
     Channels { art_tx, art_rx, albums_rx, tracks_tx, search_tx, artist_tx, library_tx }
 }
 
-async fn run(client: Client, section: String, workers: Workers) {
-    let Workers { albums_tx, mut art_rx, art_tx, mut tracks_rx, mut search_rx, mut artist_rx, mut reload_rx } = workers;
+async fn run(client: Client, section: String, workers: Workers, library: LibraryCache) {
+    let Workers { albums_tx, mut art_rx, art_tx, mut tracks_rx, mut search_rx, mut artist_rx, reload_rx } = workers;
     {
         let client = client.clone();
         let section = section.clone();
@@ -89,7 +95,7 @@ async fn run(client: Client, section: String, workers: Workers) {
             while let Some(req) = search_rx.recv().await {
                 let (client, section) = (client.clone(), section.clone());
                 tokio::spawn(async move {
-                    let _ = req.reply.send(client.search(&req.query, &section).await);
+                    answer_search(req.reply, client.search(&req.query, &section)).await;
                 });
             }
         });
@@ -104,47 +110,26 @@ async fn run(client: Client, section: String, workers: Workers) {
             }
         });
     }
-    // Cache first: paint from disk, then refresh from the server.
-    let lib_cache = cache_dir().join(format!("albums-{}.json", crate::account::scope()));
-    let t = std::time::Instant::now();
-    if let Ok(bytes) = std::fs::read(&lib_cache)
-        && let Ok(cached) = serde_json::from_slice::<Vec<Album>>(&bytes)
+    // A library request can take minutes. Even cached cover requests must
+    // be served while that request is in flight.
     {
-        eprintln!("[crate] cached library: {} albums in {:?}", cached.len(), t.elapsed());
-        let _ = albums_tx.send(("cache", Ok(cached)));
-    }
-    let t = std::time::Instant::now();
-    let mut albums = client.albums(&section).await;
-    // Test hook: leave this album out of the first fetch, as if it was
-    // added to the server after launch.
-    if let (Ok(a), Ok(k)) = (&mut albums, std::env::var("CRATE_DROP_ALBUM")) {
-        a.retain(|a| a.rating_key != k);
-    }
-    if let Ok(a) = &albums {
-        eprintln!("[crate] fetched {} albums in {:?}", a.len(), t.elapsed());
-        if let Ok(json) = serde_json::to_vec(a) {
-            let _ = write_atomic(&lib_cache, &json);
-        }
-    }
-    let _ = albums_tx.send(("plex", albums));
-    {
-        // Albums added on the server since launch: the app asks for the
-        // library again (Home or search showed an album it lacks).
-        let (client, section, albums_tx) = (client.clone(), section.clone(), albums_tx.clone());
+        let client = client.clone();
         tokio::spawn(async move {
-            while reload_rx.recv().await.is_some() {
-                // Requests that piled up meanwhile are answered by this fetch.
-                while reload_rx.try_recv().is_ok() {}
-                let albums = client.albums(&section).await;
-                if let Ok(a) = &albums
-                    && let Ok(json) = serde_json::to_vec(a)
-                {
-                    let _ = write_atomic(&lib_cache, &json);
+            let mut first = true;
+            library.sync(albums_tx, reload_rx, || {
+                let initial = std::mem::take(&mut first);
+                let (client, section) = (&client, &section);
+                async move {
+                    let t = std::time::Instant::now();
+                    let mut albums = client.albums(section).await?;
+                    // Test hook: simulate a new album arriving after startup.
+                    if initial && let Ok(key) = std::env::var("CRATE_DROP_ALBUM") {
+                        albums.retain(|a| a.rating_key != key);
+                    }
+                    eprintln!("[crate] fetched {} albums in {:?}", albums.len(), t.elapsed());
+                    Ok(albums)
                 }
-                if albums_tx.send(("plex", albums)).is_err() {
-                    break;
-                }
-            }
+            }).await;
         });
     }
 
@@ -171,5 +156,36 @@ async fn run(client: Client, section: String, workers: Workers) {
             let _ = tx.send(ArtResult { thumb: req.thumb, bytes: bytes.ok() });
             drop(permit);
         });
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_search_drops_pending_work() {
+        let (reply, rx) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let (guard, dropped) = oneshot::channel::<()>();
+        let job = tokio::spawn(answer_search(reply, async move {
+            let _guard = guard;
+            started.send(()).unwrap();
+            std::future::pending().await
+        }));
+        ready.await.unwrap();
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), job).await.unwrap().unwrap();
+        assert!(dropped.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_palette_never_starts_queued_search() {
+        let (reply, rx) = oneshot::channel();
+        drop(rx);
+        answer_search(reply, async { panic!("obsolete query ran") }).await;
+        let (reply, rx) = oneshot::channel();
+        answer_search(reply, async { Ok(Vec::new()) }).await;
+        assert!(rx.await.unwrap().unwrap().is_empty());
     }
 }

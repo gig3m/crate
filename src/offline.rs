@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate_audio::audio::source::has_audio;
-use gpui::Context;
+use gpui::{AppContext, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::{Crate, plex::{Album, Track}};
@@ -116,6 +116,13 @@ pub struct KeptAlbum {
     pub failed: Option<String>,
 }
 
+impl KeptAlbum {
+    pub(crate) fn can_check(&self) -> bool {
+        // Only the download worker can retire an older replacement part.
+        !self.tracks.is_empty() && (self.complete || self.tracks.iter().all(|t| t.prev_part.is_none()))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Index {
     pub albums: Vec<KeptAlbum>,
@@ -139,6 +146,8 @@ pub struct Job {
 #[derive(Default)]
 pub struct Offline {
     pub index: Index,
+    pub(crate) checking: bool,
+    revision: u64,
     pub job: Option<Job>,
     pub queue: VecDeque<String>,
     /// Part keys of kept tracks on this server: the only ones played locally.
@@ -147,11 +156,29 @@ pub struct Offline {
 
 impl Offline {
     pub fn new() -> Self {
-        let index = load();
+        Self::from_index(load())
+    }
+
+    fn from_index(index: Index) -> Self {
         let queue = index.albums.iter().filter(|a| !a.complete && a.failed.is_none()).map(|a| a.key.clone()).collect();
-        let mut o = Offline { index, job: None, queue, kept_parts: Default::default() };
+        let mut o = Offline { index, queue, ..Default::default() };
         o.reindex();
         o
+    }
+
+    fn apply_checks(&mut self, revision: u64, checks: Vec<(usize, FileCheck)>) -> Option<(bool, usize)> {
+        // An album can be removed, replaced or retried while the disk is being read.
+        if revision != self.revision {
+            return None;
+        }
+        let mut changed = false;
+        let mut damaged = 0;
+        for (i, check) in checks {
+            let album = &mut self.index.albums[i];
+            changed |= check.apply(album);
+            damaged += usize::from(!album.complete);
+        }
+        Some((changed, damaged))
     }
 
     fn reindex(&mut self) {
@@ -253,6 +280,43 @@ fn save(idx: &Index) -> std::io::Result<()> {
     std::fs::rename(&tmp, d.join("index.json"))
 }
 
+struct FileCheck {
+    bytes: u64,
+    missing: usize,
+}
+
+fn check_files(files: impl Iterator<Item = Option<PathBuf>>) -> std::io::Result<FileCheck> {
+    let mut result = FileCheck { bytes: 0, missing: 0 };
+    for path in files {
+        let Some(path) = path else {
+            result.missing += 1;
+            continue;
+        };
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() > 0 => result.bytes += m.len(),
+            Ok(_) => result.missing += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => result.missing += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(result)
+}
+
+impl FileCheck {
+    fn apply(self, album: &mut KeptAlbum) -> bool {
+        let complete = self.missing == 0;
+        let changed = album.bytes != self.bytes || album.complete != complete;
+        album.bytes = self.bytes;
+        if complete {
+            album.failed = None;
+        } else if album.complete || album.failed.is_none() {
+            album.failed = Some("Missing or empty files".into());
+        }
+        album.complete = complete;
+        changed
+    }
+}
+
 /// Bytes on disk for a kept album (stats every file: call off the render path).
 pub fn album_bytes(a: &KeptAlbum) -> u64 {
     a.tracks.iter().filter_map(|t| file_for(&t.part_key)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
@@ -268,10 +332,64 @@ pub fn fmt_bytes(b: u64) -> String {
 
 impl Crate {
     fn save_offline(&mut self) {
+        self.offline.revision += 1;
         self.offline.reindex();
         if let Err(e) = save(&self.offline.index) {
             self.status = format!("Couldn't save the offline list: {e}").into();
         }
+    }
+
+    /// A restored file can clear a failure. Downloads require Retry, including
+    /// after a restart, so a missing disk cannot trigger a mass download.
+    pub(crate) fn check_offline(&mut self, cx: &mut Context<Self>) {
+        if self.offline.checking || self.offline.job.is_some() || !self.offline.queue.is_empty() {
+            return;
+        }
+        let revision = self.offline.revision;
+        let albums: Vec<_> = self.offline.index.albums.iter().enumerate()
+            .filter(|(_, a)| a.can_check())
+            .map(|(i, a)| (i, a.tracks.iter().map(|t| t.part_key.clone()).collect::<Vec<_>>()))
+            .collect();
+        self.offline.checking = true;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            // If the offline drive disappears, do not save a list of
+            // failures into the directory underneath its mount point.
+            let index = dir().join("index.json");
+            std::fs::metadata(&index)?;
+            let checks = albums.into_iter().map(|(i, parts)| {
+                let files = parts.iter().map(|part| file_for(part));
+                check_files(files).map(|result| (i, result))
+            }).collect::<std::io::Result<Vec<_>>>()?;
+            std::fs::metadata(index)?;
+            Ok::<_, std::io::Error>(checks)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.offline.checking = false;
+                cx.notify();
+                let checks = match result {
+                    Ok(checks) => checks,
+                    Err(e) => {
+                        this.say(format!("Couldn’t check offline files ({e})"));
+                        return;
+                    }
+                };
+                let Some((changed, damaged)) = this.offline.apply_checks(revision, checks) else {
+                    this.say("Offline albums changed. Check files again.");
+                    return;
+                };
+                match damaged {
+                    0 => this.say("All checked files are present"),
+                    1 => this.say("1 album needs repair. Choose Retry to download missing files."),
+                    n => this.say(format!("{n} albums need repair. Choose Retry to download missing files.")),
+                }
+                if changed {
+                    this.save_offline();
+                }
+            }).ok();
+        }).detach();
     }
 
     /// Keep an album offline (or, if kept, stop keeping it).
@@ -570,5 +688,63 @@ impl Crate {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept() -> Index {
+        serde_json::from_str(r#"{"albums":[{"key":"a","title":"Album","artist":"Artist","thumb":"","complete":true,
+            "bytes":9,"tracks":[{"rating_key":"r","part_key":"/library/parts/1/a.flac","title":"Song"}]}]}"#).unwrap()
+    }
+
+    #[test]
+    fn missing_and_empty_files_require_manual_retry_even_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, []).unwrap();
+        for path in [Some(empty), Some(dir.path().join("missing")), Some(dir.path().to_owned()), None] {
+            let check = check_files(std::iter::once(path)).unwrap();
+            let mut offline = Offline::from_index(kept());
+            assert_eq!(offline.apply_checks(0, vec![(0, check)]), Some((true, 1)));
+            let saved = serde_json::to_vec(&offline.index).unwrap();
+            let restored = Offline::from_index(serde_json::from_slice(&saved).unwrap());
+            let a = &restored.index.albums[0];
+            assert!(!a.complete && a.failed.is_some());
+            assert_eq!(a.bytes, 0);
+            assert!(restored.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn rechecking_restored_files_recovers_without_downloading() {
+        let mut offline = Offline::from_index(kept());
+        let missing = FileCheck { bytes: 0, missing: 1 };
+        assert_eq!(offline.apply_checks(0, vec![(0, missing)]), Some((true, 1)));
+        assert!(offline.index.albums[0].can_check());
+        let restored = FileCheck { bytes: 9, missing: 0 };
+        assert_eq!(offline.apply_checks(0, vec![(0, restored)]), Some((true, 0)));
+        let a = &mut offline.index.albums[0];
+        assert!(a.complete && a.failed.is_none());
+        assert!(offline.queue.is_empty());
+        a.complete = false;
+        a.tracks[0].prev_part = Some("still in use".into());
+        assert!(!a.can_check());
+    }
+
+    #[test]
+    fn check_counts_bytes_and_ignores_stale_results() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"music").unwrap();
+        let scan = || check_files(std::iter::once(Some(file.path().to_owned()))).unwrap();
+        let mut offline = Offline::from_index(kept());
+        assert_eq!(offline.apply_checks(0, vec![(0, scan())]), Some((true, 0)));
+        assert_eq!(offline.index.albums[0].bytes, 5);
+        assert_eq!(offline.apply_checks(0, vec![(0, scan())]), Some((false, 0)));
+        offline.index.albums.clear();
+        offline.revision += 1;
+        assert_eq!(offline.apply_checks(0, vec![(0, scan())]), None);
     }
 }
