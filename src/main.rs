@@ -11,6 +11,7 @@
 mod covers;
 mod diagnostics;
 mod services;
+mod providers;
 mod startup;
 mod state;
 
@@ -151,7 +152,7 @@ struct Crate {
     search: Entity<InputState>,
     cols: usize,
     tracks_tx: mpsc::UnboundedSender<TracksRequest>,
-    plex: (String, String),
+    plex: plex::Client,
     autoplay: Option<usize>,
     view: View,
     album_scroll: gpui::ScrollHandle,

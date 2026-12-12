@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(crate) struct Refresh {
     pub(crate) loading: bool,
+    pub(crate) reload_sources: bool,
     pub(crate) error: Option<String>,
     failures: usize,
     last_success: Option<Instant>,
@@ -97,9 +98,14 @@ impl Crate {
                 {
                     res = Err(anyhow::anyhow!("test: hubs failed"));
                 }
-                match res {
+                let error = match res {
                     Ok(mut home) => {
-                        this.refresh.loaded();
+                        let retry = home.retry.take();
+                        if retry.is_none() {
+                            this.refresh.loaded();
+                        } else {
+                            this.refresh.snapshot = load_gen;
+                        }
                         // A playlist edit since this load began reloaded the
                         // list: keep that newer one.
                         if this.refresh.playlists != lists_gen
@@ -108,25 +114,28 @@ impl Crate {
                             home.playlists = h.playlists.clone();
                         }
                         this.home_loaded(home, cx);
+                        retry
                     }
-                    Err(e) => {
-                        eprintln!("[crate] hubs: {e:#}");
-                        let wait = this.refresh.failed(format!("{e:#}"));
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(wait).await;
-                            this.update(cx, |this, cx| {
-                                // Only the latest load's timer: a Retry click or
-                                // another load since has its own.
-                                if this.refresh.retry_due(load_gen) {
-                                    this.load_home(cx);
-                                }
-                            })
-                            .ok();
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(error) = error {
+                    eprintln!("[crate] hubs: {error}");
+                    let wait = this.refresh.failed(error);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        this.update(cx, |this, cx| {
+                            // Only the latest load's timer: a Retry click or
+                            // another load since has its own.
+                            if this.refresh.retry_due(load_gen) {
+                                this.load_home(cx);
+                            }
                         })
-                        .detach();
-                        cx.notify();
-                    }
+                        .ok();
+                    })
+                    .detach();
+                    cx.notify();
                 }
+                if std::mem::take(&mut this.refresh.reload_sources) { this.load_home(cx); }
             })
             .ok();
         })
@@ -147,7 +156,7 @@ impl Crate {
             .map(|i| &i.rating_key)
             .chain(home.last_played.iter().map(|(a, _)| &a.rating_key))
             .find(|k| !known(k));
-        if let Some(k) = missing {
+        if let Some(k) = missing && self.plex.sources.is_none() {
             eprintln!("[crate] home shows album {k}, not in the loaded library: reloading it");
             self.reload_library();
         }

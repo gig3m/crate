@@ -28,6 +28,7 @@ pub struct HubRow {
 /// Everything the shell and Home need at startup.
 #[derive(Clone, Debug, Default)]
 pub struct Home {
+    pub retry: Option<String>,
     pub rows: Vec<HubRow>,
     pub playlists: Vec<Playlist>,
     pub server: String,
@@ -142,7 +143,7 @@ impl Client {
         Ok((env.mc.id.unwrap_or(0), env.mc.metadata.into_iter().filter_map(Meta::into_track).collect()))
     }
 
-    pub async fn home(&self, section: &str) -> anyhow::Result<Home> {
+    pub async fn plex_home(&self, section: &str) -> anyhow::Result<Home> {
         let (mood_path, decade_path, genre_path) = (
             format!("/library/sections/{section}/mood?type=9"),
             format!("/library/sections/{section}/decade"),
@@ -154,7 +155,7 @@ impl Client {
         let track_mood_path = format!("/library/sections/{section}/mood?type=10");
         let (rows, playlists, server, last, moods, decades, genres, section_meta, track_moods) = tokio::join!(
             self.home_hubs(section),
-            self.playlists(),
+            self.plex_playlists(),
             self.server_name(),
             self.last_played(section),
             self.directory(&mood_path),
@@ -203,8 +204,9 @@ impl Client {
             .collect();
         decades.sort();
         Ok(Home {
+            retry: None,
             rows: rows?,
-            playlists: playlists.unwrap_or_default(),
+            playlists: if self.sources.is_some() { playlists? } else { playlists.unwrap_or_default() },
             server: server.unwrap_or_else(|_| "Plex".into()),
             last_played: last.ok().flatten(),
             moods,

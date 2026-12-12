@@ -50,11 +50,18 @@ impl Crate {
     }
 
     fn source(&self, t: &Track) -> Source {
+        if let Some(path) = self.plex.sources.as_ref().and_then(|lib| lib.preferred(t)) {
+            return Source::File(path);
+        }
         // Kept offline (on this server): play the local copy.
         if let Some(kept) = self.offline.local(&t.part_key) {
             return Source::File(kept);
         }
-        let (base, token) = self.plex.clone();
+        if crate::providers::external(&t.rating_key) {
+            return self.plex.library().and_then(|lib| lib.source(t, self.playback.remote_kbps))
+                .unwrap_or_else(|_| Source::File(Default::default()));
+        }
+        let (base, token) = self.plex.endpoint().cloned().unwrap_or_else(|| ("offline://crate".into(), String::new()));
         let scope = crate::account::scope();
         let id = t.part_key.split('/').nth(3).unwrap_or("x").to_string();
         let kbps = self.transcode_kbps();
@@ -72,6 +79,7 @@ impl Crate {
                 t.rating_key
             );
             return Source::Http {
+                jellyfin: None,
                 url: format!("{base}/music/:/transcode/universal/start.ogg?{q}"),
                 token,
                 // Keeps `part-<id>.` so the engine label still names the part.
@@ -83,6 +91,7 @@ impl Crate {
         }
         let ext = t.part_key.rsplit('.').next().unwrap_or("bin").to_string();
         Source::Http {
+            jellyfin: None,
             url: format!("{base}{}", t.part_key),
             token,
             cache: crate::plex::audio_cache_dir().join(format!("part-{id}.{scope}.{ext}")),

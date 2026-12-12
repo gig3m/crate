@@ -172,6 +172,7 @@ impl Crate {
         // Actions for the top artist or album.
         if self.ui.pal_scope == 0
             && let Some((_, Item::Hit(top))) = out.first()
+            && !crate::providers::external(&top.rating_key)
         {
             match top.kind.as_str() {
                 "artist" => out.push(("Actions", Item::Radio(top.rating_key.clone(), format!("Start artist radio: {}", top.title)))),

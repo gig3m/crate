@@ -10,7 +10,7 @@ fn fixture(dir: &std::path::Path, replies: Vec<&'static str>) -> (Source, thread
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/library/parts/1/file.flac", listener.local_addr().unwrap());
     let src =
-        Source::Http { url, token: "fixture".into(), cache: dir.join("track.flac"), prepare: None, len_ms: None, start_ms: 0 };
+        Source::Http { jellyfin: None, url, token: "fixture".into(), cache: dir.join("track.flac"), prepare: None, len_ms: None, start_ms: 0 };
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
         let mut requests = vec![];
@@ -172,4 +172,25 @@ fn stop_interrupts_a_stalled_read_and_discards_the_late_body() {
         thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn jellyfin_stream_and_range_retry_use_only_its_own_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut src, server) = fixture(dir.path(), vec![CUT, "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nETag: \"one\"\r\n\r\ndef"]);
+    if let Source::Http { jellyfin, url, .. } = &mut src {
+        let auth = Arc::new(JellyfinAuth::default());
+        *jellyfin = Some(auth.clone());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            auth.set(Some("fixture".into()));
+        });
+        url.push_str("?static=true");
+    }
+    assert_eq!(read(&src).unwrap(), b"abcdef");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for r in requests {
+        assert!(r.contains("authorization: fixture") && !r.contains("x-plex"));
+    }
 }

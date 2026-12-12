@@ -552,7 +552,9 @@ impl Crate {
                     ("Source", source, true),
                     match tx {
                         // What the engine actually opened for this track.
-                        None if n.local_played.contains(&n.idx) => ("Offline copy", "Kept on this computer · original file · no stream".into(), true),
+                        None if n.local_played.contains(&n.idx) => ("Local file", "On this computer · original file · no stream".into(), true),
+                        Some(k) if crate::providers::jelly(&n.tracks[n.idx].rating_key) => ("Jellyfin", format!("Transcoded · MP3 ~{k} kbps"), false),
+                        None if crate::providers::jelly(&n.tracks[n.idx].rating_key) => ("Jellyfin", "Direct play · original file".into(), true),
                         Some(k) => ("Plex stream", format!("Transcoded · Opus ~{k} kbps · remote connection"), false),
                         None => ("Plex stream", "Direct play · original file · no transcode".into(), true),
                     },

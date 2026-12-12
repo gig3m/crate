@@ -14,8 +14,12 @@ pub(crate) struct LibraryCache {
 
 impl LibraryCache {
     pub(crate) fn preload(rt: &tokio::runtime::Handle) -> Self {
-        let path = cache_dir().join(format!("albums-{}.json", crate::account::scope()));
+        let path = cache_dir().join(format!("albums-{}.json", crate::account::plex_scope()));
         Self::read(rt, path)
+    }
+
+    pub(super) async fn cached(self) -> Option<Albums> {
+        self.initial.await.ok().flatten()
     }
 
     fn read(rt: &tokio::runtime::Handle, path: PathBuf) -> Self {
@@ -99,6 +103,7 @@ mod tests {
 
     fn albums(title: &str) -> Vec<Album> {
         vec![Album {
+            added_at: 0,
             rating_key: "1".into(),
             title: title.into(),
             artist_key: "2".into(),

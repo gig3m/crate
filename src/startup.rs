@@ -56,7 +56,7 @@ pub(crate) fn run() {
         }
         Some("--help" | "-h") => {
             println!(
-                "Crate {}: a Plex music player.\n\nUsage: crate-player [option]\n\n  (none)            open Crate\n  --sign-out        forget the saved Plex sign-in\n  --import-env      save PLEX_URL, PLEX_TOKEN and PLEX_SECTION from the environment as the sign-in\n  --import-legacy   copy old pins and queue to the saved sign-in without overwriting\n  --check-servers   list the servers the plex.tv token in PLEX_TOKEN can reach\n  --version         print the version\n  --help            this help",
+                "Crate {}: a Plex, Jellyfin and local music player.\n\nUsage: crate-player [option]\n\n  (none)            open Crate\n  --sources         manage music sources\n  --sign-out        forget the saved Plex sign-in\n  --import-env      save PLEX_URL, PLEX_TOKEN and PLEX_SECTION from the environment as the sign-in\n  --import-legacy   copy old pins and queue to the saved sign-in without overwriting\n  --check-servers   list the servers the plex.tv token in PLEX_TOKEN can reach\n  --version         print the version\n  --help            this help",
                 env!("CARGO_PKG_VERSION")
             );
             return;
@@ -65,7 +65,7 @@ pub(crate) fn run() {
     }
     if let Some(a) = std::env::args().skip(1).find(|a| {
         a.starts_with('-')
-            && !matches!(a.as_str(), "--sign-out" | "--import-env" | "--check-servers" | "--refresh-server" | "--import-legacy")
+            && !matches!(a.as_str(), "--sources" | "--sign-out" | "--import-env" | "--check-servers" | "--refresh-server" | "--import-legacy")
     }) {
         eprintln!("crate-player: unknown option {a} (see --help)");
         std::process::exit(2);
@@ -188,10 +188,17 @@ pub(crate) fn run() {
         return;
     }
     startup_mark("runtime up");
-    let Some(acct) = account::load() else {
+    let cfg = providers::Config::load().unwrap_or_else(|e| cli_error!("Music sources: {e}"));
+    let account = account::load();
+    if args.iter().any(|a| a == "--sources") || (account.is_none() && cfg.sources.is_empty()) {
         run_setup(rt);
         return;
-    };
+    }
+    let has_plex = account.is_some();
+    let acct = account.unwrap_or_else(|| account::Account {
+        url: "offline://crate".into(), server_id: "local-sources".into(),
+        section: "music".into(), ..Default::default()
+    });
     // One Crate at a time: a second launch raises the first and exits.
     if !instance::acquire() {
         instance::hand_off();
@@ -218,14 +225,31 @@ pub(crate) fn run() {
     instance::listen(transport_tx.clone());
     // Offline files are scoped by the address the account was saved with,
     // not whichever one answers this session.
-    account::init_scope(&acct);
+    account::init_scope(&acct, &cfg.namespace());
     let library = plex::LibraryCache::preload(rt.handle());
     let saved_url = acct.url.clone();
     startup_mark("account loaded");
-    let acct = rt.block_on(account::ensure_reachable(acct));
+    let acct = if has_plex { rt.block_on(account::ensure_reachable(acct)) } else { acct };
     startup_mark("server reachable");
     let (base, token, section) = (acct.url.clone(), acct.token.clone(), acct.section.clone());
-    offline::set_scope(&acct.server_id, &saved_url);
+    let mut client = plex::Client::new(base, token);
+    if cfg.namespace().is_empty() {
+        offline::set_scope(&acct.server_id, &saved_url);
+    } else {
+        offline::set_scope(&format!("multi-{}", account::scope()), "multi");
+    }
+    if !cfg.sources.is_empty() {
+        client.sources = Some(providers::Library::open(cfg, has_plex).unwrap_or_else(|e| cli_error!("Music catalog: {e}")));
+    }
+    let remote = rt.block_on(is_remote(&acct));
+    if std::env::var_os("CRATE_TRACE").is_some() {
+        eprintln!("[crate] {} -> {}", acct.url, if remote { "remote" } else { "local" });
+    }
+    let services = Services::start(rt, client, section, remote, transport_tx, transport_rx, library);
+    open_player(services);
+}
+
+async fn is_remote(acct: &account::Account) -> bool {
     // Remote when the address in use is one Plex lists as not local (or a
     // relay), unless its host resolves to a private or Tailscale IP (e.g.
     // a name like plex.example.com on a tailnet): LAN and tailnet links are treated as
@@ -233,25 +257,56 @@ pub(crate) fn run() {
     // internet. Relays always stay remote.
     // An address Plex doesn't list (PLEX_URL) counts as local.
     // CRATE_REMOTE=1/0 overrides, for testing.
-    let remote = match std::env::var("CRATE_REMOTE").ok().as_deref() {
+    match std::env::var("CRATE_REMOTE").ok().as_deref() {
         Some("1") => true,
         Some("0") => false,
         _ => match acct.connections.iter().find(|c| c.uri == acct.url) {
             Some(c) if c.relay => true,
-            Some(c) if !c.local => !rt.block_on(account::resolves_private(&acct.url)),
+            Some(c) if !c.local => !account::resolves_private(&acct.url).await,
             _ => false,
         },
-    };
-    if std::env::var_os("CRATE_TRACE").is_some() {
-        eprintln!("[crate] {} -> {}", acct.url, if remote { "remote" } else { "local" });
     }
-    let services = Services::start(rt, plex::Client::new(base, token), section, remote, transport_tx, transport_rx, library);
-    open_player(services);
+}
+
+// One bounded probe at a time. Keep the offline queue and library intact.
+fn retry_connection(cx: &mut Context<Crate>) {
+    cx.spawn(async move |this, cx| {
+        let mut seconds = 5;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(seconds)).await;
+            seconds = (seconds * 2).min(60);
+            let attempt = plex_call(|_| async {
+                let Some(saved) = account::load() else { return Ok(None) };
+                let Some(acct) = account::probe_saved(&saved, account::plex_scope()).await else { return Ok(None) };
+                let remote = is_remote(&acct).await;
+                Ok((account::load().as_ref() == Some(&saved)).then_some((acct, remote)))
+            });
+            let Ok(Ok(Some((acct, remote)))) = attempt.await else { continue };
+            this.update(cx, |this, cx| {
+                let _ = REMOTE.set(remote);
+                this.plex.connect(acct.url, acct.token);
+                this.server_down_until = None;
+                this.sync_upcoming();
+                this.pump_offline(cx);
+                this.reload_library();
+                this.load_home(cx);
+                for thumb in std::mem::take(&mut this.requested) {
+                    this.request_thumb(&thumb);
+                }
+                this.say("Plex reconnected");
+                cx.notify();
+            }).ok();
+            break;
+        }
+    }).detach();
 }
 
 fn restore_session(window: &mut Window, cx: &mut Context<Crate>, services: Services) -> Crate {
     let mut c = Crate::new(window, cx, services);
     startup_mark("app state built");
+    if c.plex.has_plex() && c.plex.endpoint().is_none() {
+        retry_connection(cx);
+    }
     c.check_saved_output(cx);
     c.load_home(cx);
     c.restore_resume(cx);

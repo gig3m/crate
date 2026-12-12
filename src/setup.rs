@@ -16,6 +16,9 @@ enum Step {
     Working(String),
     Libraries { url: String, token: String, server: String, sections: Vec<(String, String)> },
     Manual,
+    Folder,
+    Jellyfin,
+    Remove(usize),
     Failed(String),
 }
 
@@ -26,6 +29,12 @@ pub struct Setup {
     step: Step,
     /// Bumped when the user goes back; a running poll sees it and stops.
     run: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    folder: Entity<InputState>,
+    jelly_url: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    configured: Vec<(String,String)>,
+    can_return: bool,
     url_in: Entity<InputState>,
     token_in: Entity<InputState>,
     /// The server chosen via plex.tv (its id and addresses get saved too).
@@ -41,6 +50,12 @@ impl Setup {
             http: account::http_client(),
             step: Step::Start,
             run: Default::default(),
+            folder: cx.new(|cx| InputState::new(window, cx).placeholder("/home/you/Music")),
+            jelly_url: cx.new(|cx| InputState::new(window, cx).placeholder("https://music.example.org")),
+            username: cx.new(|cx| InputState::new(window, cx).placeholder("Username")),
+            password: cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true)),
+            can_return: account::load().is_some() || crate::providers::Config::load().is_ok_and(|c|!c.sources.is_empty()),
+            configured: crate::providers::Config::load().unwrap_or_default().sources.iter().map(|p|(p.id(),p.name())).collect(),
             url_in: cx.new(|cx| InputState::new(window, cx).placeholder("http://my-server:32400")),
             token_in: cx.new(|cx| InputState::new(window, cx).placeholder("X-Plex-Token").masked(true)),
             found: None,
@@ -72,6 +87,23 @@ impl Setup {
 
     fn fail(&mut self, e: anyhow::Error) {
         self.step = Step::Failed(format!("{e:#}"));
+    }
+
+    fn restart(&mut self, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+        match result.and_then(|_| account::relaunch()) {
+            Ok(()) => cx.quit(),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn connect_jellyfin(&mut self, cx: &mut Context<Self>) {
+        let url = self.jelly_url.read(cx).value().trim().to_string();
+        let name = self.username.read(cx).value().trim().to_string();
+        let password = self.password.read(cx).value().to_string();
+        self.step = Step::Working("Signing in to Jellyfin…".into());
+        self.call(cx, crate::providers::Config::login(url, name, password), |this, response, cx| {
+            this.restart(response.and_then(crate::providers::Config::add), cx);
+        });
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -232,12 +264,29 @@ impl Render for Setup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.clone();
         let text = |s: String| div().text_size(px(14.0)).line_height(px(21.0)).text_color(rgb(t.text2)).child(s);
+        let field = |input: &Entity<InputState>| div().h(px(36.0)).px(px(8.0)).rounded(px(8.0))
+            .border_1().border_color(rgb(t.border)).bg(rgb(t.surface)).child(Input::new(input).appearance(false));
+        let back = || Self::button("back", "Back", false, &t).on_click(cx.listener(|this, _, _, cx| {
+            this.step = Step::Start;
+            cx.notify();
+        }));
         let body: gpui::AnyElement = match &self.step {
             Step::Start => div()
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
-                .child(text("Sign in with your Plex account to play your music library. Crate opens Plex in your browser to approve it.".into()))
+                .child(div().flex().items_center().justify_between().child(text("Music sources".into()))
+                    .when(self.can_return,|d|d.child(Self::button("return-player","Open player",false,&t)
+                    .on_click(cx.listener(|this,_,_,cx|this.restart(Ok(()),cx))))))
+                .child(div().id("source-list").max_h(px(140.0)).overflow_y_scroll().children(self.configured.iter().enumerate().map(|(i,(_,name))| {
+                    div().id(("source",i)).py(px(5.0)).flex().items_center().gap(px(10.0))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).child(name.clone()))
+                        .child(div().text_size(px(12.0)).text_color(rgb(t.red)).child("Remove"))
+                        .cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {this.step=Step::Remove(i);cx.notify();}))
+                })))
+                .child(div().flex().gap(px(10.0))
+                    .child(Self::button("folder", "Local folder", false, &t).on_click(cx.listener(|this, _, _, cx| {this.step=Step::Folder;cx.notify();})))
+                    .child(Self::button("jellyfin", "Jellyfin", false, &t).on_click(cx.listener(|this, _, _, cx| {this.step=Step::Jellyfin;cx.notify();}))))
                 .child(
                     div()
                         .flex()
@@ -249,6 +298,25 @@ impl Render for Setup {
                         }))),
                 )
                 .into_any_element(),
+            Step::Folder => div().flex().flex_col().gap(px(12.0))
+                .child(text("Enter the full path to your music folder. Crate scans subfolders and leaves your files unchanged.".into()))
+                .child(field(&self.folder))
+                .child(div().flex().gap(px(10.0)).child(Self::button("add-folder","Add folder",true,&t).on_click(cx.listener(|this,_,_,cx|{
+                    let folder=this.folder.read(cx).value().trim().to_string();
+                    this.restart(crate::providers::Config::folder(&folder).and_then(crate::providers::Config::add),cx);
+                }))).child(back())).into_any_element(),
+            Step::Jellyfin => div().flex().flex_col().gap(px(12.0))
+                .child(text("Sign in to Jellyfin. Use HTTPS outside your trusted network. Crate saves only the session token and server details.".into()))
+                .child(field(&self.jelly_url)).child(field(&self.username)).child(field(&self.password))
+                .child(div().flex().gap(px(10.0)).child(Self::button("add-jellyfin","Sign in",true,&t).on_click(cx.listener(|this,_,_,cx|this.connect_jellyfin(cx)))).child(back())).into_any_element(),
+            Step::Remove(i) => {
+                let i=*i;
+                div().flex().flex_col().gap(px(12.0))
+                    .child(text(format!("Remove {} from Crate? Original files stay in place.",self.configured[i].1)))
+                    .child(div().flex().gap(px(10.0)).child(Self::button("remove-source","Remove",true,&t).on_click(cx.listener(move |this,_,_,cx|{
+                        this.restart(crate::providers::Config::remove(&this.configured[i].0),cx);
+                    }))).child(back())).into_any_element()
+            }
             Step::Waiting { url, .. } => {
                 let url2 = url.clone();
                 div()

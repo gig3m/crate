@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 /// The music library section key for this account.
 static SECTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// Whether the server address in use is remote (set once at launch).
+/// Whether the server address in use is remote (set once on connection).
 pub(crate) static REMOTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn section() -> String {
@@ -34,7 +34,7 @@ where
 
 pub(crate) struct Services {
     pub(crate) channels: plex::Channels,
-    pub(crate) plex: (String, String),
+    pub(crate) plex: plex::Client,
     pub(crate) transport_rx: mpsc::UnboundedReceiver<Transport>,
     pub(crate) mpris: mpsc::UnboundedSender<Update>,
 }
@@ -49,11 +49,13 @@ impl Services {
         transport_rx: mpsc::UnboundedReceiver<Transport>,
         library: plex::LibraryCache,
     ) -> Self {
-        let _ = REMOTE.set(remote);
+        if client.endpoint().is_some() {
+            let _ = REMOTE.set(remote);
+        }
         let _ = SECTION.set(section.clone());
         let mpris = mpris::start(transport_tx);
         let _ = mpris.send(Update::Volume(theme::saved_volume() as f64));
-        let plex = (client.base.clone(), client.token.clone());
+        let plex = client.clone();
         let _ = PLEX.set((rt.handle().clone(), client.clone()));
         let channels = plex::start(rt, client, section, library);
         Self { channels, plex, transport_rx, mpris }

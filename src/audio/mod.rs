@@ -1096,6 +1096,23 @@ fn realtime_unavailable() -> bool {
     })
 }
 
+// A sink can disappear without an Error or Unconnected event. Even a
+// starving decoder gets process callbacks (silence), so watch the graph,
+// not the played clock. Count separate observations, not missed timer ticks.
+#[derive(Default)]
+struct OutputWatch {
+    previous: Option<u64>,
+    stalled: u8,
+}
+
+impl OutputWatch {
+    fn tick(&mut self, active: bool, callbacks: u64) -> bool {
+        self.stalled = if active && self.previous == Some(callbacks) { self.stalled.saturating_add(1) } else { 0 };
+        self.previous = active.then_some(callbacks);
+        self.stalled >= 5
+    }
+}
+
 fn pw_thread(
     cmd_rx: pw::channel::Receiver<Cmd>,
     cons: Arc<Mutex<rtrb::Consumer<f32>>>,
@@ -1143,11 +1160,10 @@ fn pw_thread(
             };
             if let Some(t) = &target {
                 props.insert("target.object", t.as_str());
-                // Tests: never fall back to a real device if the target is missing.
-                if std::env::var_os("CRATE_TARGET_STRICT").is_some() {
-                    props.insert("node.dont-fallback", "true");
-                    props.insert("node.dont-reconnect", "true");
-                }
+                // A chosen headset disappearing must not route music to speakers.
+                // System default (no explicit target) still follows device changes.
+                props.insert("node.dont-fallback", "true");
+                props.insert("node.dont-reconnect", "true");
             }
             let stream = pw::stream::StreamBox::new(&core, "crate-playback", props)?;
             // SAFETY (spike): the stream borrows `core`, which lives for the
@@ -1288,10 +1304,24 @@ fn pw_thread(
     let draining2 = draining.clone();
     // The stream runs only when it is buffered (ready) AND the caller hasn't paused.
     let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+    let watch = std::rc::Rc::new(std::cell::RefCell::new(OutputWatch::default()));
+    let timer = mainloop.loop_().add_timer({
+        let (ready, stats, quit, events, watch) = (ready.clone(), stats.clone(), mainloop.clone(), ev.clone(), watch.clone());
+        move |_| {
+            let active = ready.get() && !stats.paused.load(Ordering::Acquire);
+            if watch.borrow_mut().tick(active, stats.callbacks.load(Ordering::Relaxed)) {
+                output_failed(&stats, &events, "device stopped responding".into());
+                quit.quit();
+            }
+        }
+    });
+    let second = Some(Duration::from_secs(1));
+    timer.update_timer(second, second).into_result()?;
     let apply = {
         let (live, ready, stats, draining) = (live.clone(), ready.clone(), stats.clone(), draining.clone());
         move || {
             if let Some(Live { stream: s, .. }) = live.borrow().as_ref() {
+                *watch.borrow_mut() = OutputWatch::default();
                 let _ = s.set_active(ready.get() && !stats.paused.load(Ordering::Acquire));
                 if draining.get() {
                     // set_active cancelled the drain; re-arm it. If now paused,

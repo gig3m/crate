@@ -9,7 +9,7 @@ mod runtime;
 
 pub use cache::{AUDIO_CACHE_MAX, audio_cache_dir, cache_dir, partial_path, prune_audio_cache};
 pub use client::{Client, client_id, unreachable};
-pub use home::{Home, HubItem};
+pub use home::{Home, HubItem, HubRow};
 pub use library::{AlbumDetail, ArtistInfo, HistoryItem, SearchHit, TrackDetail};
 pub use playlists::{Playlist, PlaylistDetail};
 pub(crate) use library_sync::{AlbumResult, LibraryCache};
@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Album {
+    #[serde(default)]
+    pub added_at: i64,
     pub rating_key: String,
     /// The artist's rating key (Plex parentRatingKey).
     #[serde(default)]
@@ -135,8 +137,15 @@ struct Part {
     key: String,
 }
 
+fn number_or_string<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<i64>,D::Error>{
+    let n=serde_json::Value::deserialize(d)?;
+    Ok(n.as_i64().or_else(||n.as_str()?.parse().ok()))
+}
+
 #[derive(Deserialize)]
 struct Meta {
+    #[serde(rename = "addedAt", default, deserialize_with = "number_or_string")]
+    added_at: Option<i64>,
     #[serde(rename = "ratingKey", default)]
     rating_key: String,
     title: String,
@@ -185,6 +194,7 @@ fn lenient_rating<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>,
 impl Meta {
     fn into_album(self) -> Album {
         Album {
+            added_at: self.added_at.unwrap_or_default(),
             artist_key: self.parent_rating_key,
             rating_key: self.rating_key,
             title: self.title,

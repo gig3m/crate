@@ -1,8 +1,8 @@
 [package]
 name = "crate-player"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Crate: a Plex music player for Linux desktops (Omarchy/Hyprland), with gapless, bit-perfect PipeWire playback"
+description = "Crate: a Plex, Jellyfin and local music player for Linux desktops (Omarchy/Hyprland), with gapless, bit-perfect PipeWire playback"
 license = "Apache-2.0"
 repository = "https://github.com/gig3m/crate"
 readme = "README.md"
@@ -37,4 +37,8 @@ mpris-server = { version = "0.11.0", features = ["tokio"] }
 # Asks the desktop portal whether realtime scheduling is available (audio).
 zbus = "5.19"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 tempfile = "3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2.5"
+chrono = { version = "0.4", default-features = false, features = ["std"] }

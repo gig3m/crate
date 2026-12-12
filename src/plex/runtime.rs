@@ -115,6 +115,14 @@ async fn run(client: Client, section: String, workers: Workers, library: Library
     {
         let client = client.clone();
         tokio::spawn(async move {
+            if let Some(lib) = client.sources.clone() {
+                if lib.plex && let Some(snapshot) = library.cached().await
+                    && let Err(e) = lib.seed_plex(&snapshot) {
+                    eprintln!("[crate] Plex catalog import failed ({e})");
+                }
+                lib.sync(client, section, albums_tx, reload_rx).await;
+                return;
+            }
             let mut first = true;
             library.sync(albums_tx, reload_rx, || {
                 let initial = std::mem::take(&mut first);

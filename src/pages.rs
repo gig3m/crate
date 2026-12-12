@@ -107,7 +107,9 @@ impl Crate {
                         let cards: Vec<_> = row
                             .into_iter()
                             .map(|(key, name, count)| {
-                                let thumb = format!("/library/metadata/{key}/thumb");
+                                let thumb = if crate::providers::external(&key) {
+                                    this.plex.sources.as_ref().and_then(|lib|lib.artist_thumb(&key)).unwrap_or_default()
+                                } else { format!("/library/metadata/{key}/thumb") };
                                 this.request_thumb(&thumb);
                                 let face = this.cover_image(&thumb, "", w, w / 2.0).into_any_element();
                                 let (k2, n2) = (key.clone(), name.clone());
@@ -316,6 +318,7 @@ impl Crate {
                 let state = match job {
                     Some(j) => format!("downloading {}/{}", j.done_tracks, j.total_tracks),
                     None if a.complete => format!("{} tracks · {}", a.tracks.len(), fmt_bytes(size)),
+                    None if queued && !self.plex.can_download(&a.key) => "waiting for server".into(),
                     None if queued => "queued".into(),
                     None => a.failed.clone().map(|f| format!("failed: {f}")).unwrap_or_else(|| "download failed".into()),
                 };
@@ -405,7 +408,7 @@ impl Crate {
             .collect();
         let n = albums.len();
         let checking = self.offline.checking;
-        let can_check = self.offline.job.is_none() && self.offline.queue.is_empty() && albums.iter().any(|a| a.can_check());
+        let can_check = self.offline.can_scan();
         div()
             .id("offline")
             .flex_1()

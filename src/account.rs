@@ -55,8 +55,16 @@ impl Account {
 
 static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub fn init_scope(a: &Account) {
-    SCOPE.set(crate_audio::library_scope(&a.server_id, &a.url, &a.section, &a.token)).expect("scope already set");
+static PLEX_SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn init_scope(a: &Account, extra: &str) {
+    let primary = crate_audio::library_scope(&a.server_id, &a.url, &a.section, &a.token);
+    PLEX_SCOPE.set(primary.clone()).expect("Plex scope already set");
+    SCOPE.set(if extra.is_empty() { primary } else { format!("{primary}-{extra}") }).expect("scope already set");
+}
+
+pub fn plex_scope() -> &'static str {
+    PLEX_SCOPE.get().expect("library selected")
 }
 
 pub fn scope() -> &'static str {
@@ -78,6 +86,32 @@ pub async fn server_identity(http: &reqwest::Client, url: &str) -> anyhow::Resul
         .send().await?.error_for_status()?.json().await?;
     let id = v["MediaContainer"]["machineIdentifier"].as_str().filter(|id| !id.is_empty()).context("missing Plex server identity")?;
     Ok(id.to_owned())
+}
+
+/// Offline retries are read-only and unauthenticated, including alternate
+/// routes. Never adopt a different library in an already running player.
+pub async fn probe_saved(saved: &Account, expected_scope: &str) -> Option<Account> {
+    if crate_audio::library_scope(&saved.server_id, &saved.url, &saved.section, &saved.token) != expected_scope {
+        return None;
+    }
+    let http = http_client();
+    let id = server_identity(&http, &saved.url).await.ok();
+    if identity_matches(&saved.server_id, id.as_deref()) {
+        return Some(saved.clone());
+    }
+    if saved.server_id.is_empty() {
+        return None;
+    }
+    let mut routes: Vec<_> = saved.connections.iter()
+        .filter(|c| c.uri != saved.url && c.uri.starts_with("https://")).collect();
+    routes.sort_by_key(|c| rank(c.local, true, c.relay));
+    for c in routes {
+        let id = server_identity(&http, &c.uri).await.ok();
+        if identity_matches(&saved.server_id, id.as_deref()) {
+            return Some(Account { url: c.uri.clone(), ..saved.clone() });
+        }
+    }
+    None
 }
 
 /// At launch: make sure the saved address is still this server, and move
@@ -154,7 +188,7 @@ pub async fn ensure_reachable(mut a: Account) -> Account {
 }
 
 #[cfg(test)]
-fn path() -> PathBuf {
+pub(crate) fn path() -> PathBuf {
     thread_local! {
         static DIR: tempfile::TempDir = tempfile::tempdir().expect("isolated test account");
     }
@@ -162,7 +196,7 @@ fn path() -> PathBuf {
 }
 
 #[cfg(not(test))]
-fn path() -> PathBuf {
+pub(crate) fn path() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
@@ -254,7 +288,7 @@ pub fn save_if_current(old: &Account, new: &Account) -> anyhow::Result<()> {
 /// removed, and across the background address upgrade's check and write,
 /// so the upgrade can't resurrect a sign-out or clobber a new sign-in from
 /// another process.
-fn lock() -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock() -> anyhow::Result<std::fs::File> {
     let p = path();
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -580,5 +614,34 @@ mod identity_tests {
         let offline = ensure_reachable(a).await;
         assert!(offline.token.is_empty());
         assert_eq!(offline.url, "offline://crate");
+    }
+
+    #[tokio::test]
+    async fn offline_workers_reconnect_only_to_the_selected_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for id in ["wrong", "known"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /identity ") && !req.contains("secret"));
+                let body = serde_json::json!({"MediaContainer":{"machineIdentifier":id}}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let saved = Account { url, token: "secret".into(), server_id: "known".into(), section: "1".into(), ..Default::default() };
+        let scope = crate_audio::library_scope("known", "", "1", "secret");
+        let client = crate::plex::Client::new("offline://crate".into(), String::new());
+        let worker = client.clone();
+        assert!(probe_saved(&saved, "changed").await.is_none());
+        assert!(probe_saved(&saved, &scope).await.is_none());
+        assert!(worker.endpoint().is_none());
+        let verified = probe_saved(&saved, &scope).await.unwrap();
+        client.connect(verified.url, verified.token);
+        assert_eq!(worker.endpoint(), Some(&(saved.url, saved.token)));
+        server.join().unwrap();
     }
 }

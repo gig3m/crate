@@ -177,7 +177,7 @@ impl Crate {
         if pending.remaining == 0 {
             self.pending_ratings.remove(&result.key);
             if !result.ok {
-                self.say("Couldn't save rating to Plex. Restored the previous rating.");
+                self.say("Couldn't save rating. Restored the previous rating.");
             }
             cx.notify();
         }

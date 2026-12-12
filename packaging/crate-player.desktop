@@ -2,7 +2,7 @@
 Type=Application
 Name=Crate
 GenericName=Music Player
-Comment=Plex music client for Omarchy
+Comment=Play music from Plex, Jellyfin and local folders
 Exec=crate-player
 Icon=crate-player
 Terminal=false

@@ -140,3 +140,20 @@ fn rapid_skips_cancel_pending_output_without_reporting_a_failure() {
         assert!(engine.events.try_recv().is_err());
     }
 }
+
+#[test]
+fn output_watch_ignores_pause_priming_and_brief_graph_changes() {
+    let mut watch = OutputWatch::default();
+    for _ in 0..12 {
+        assert!(!watch.tick(false, 0));
+    }
+    for count in [0, 0, 0, 0, 0, 1, 2, 3, 4, 5] {
+        assert!(!watch.tick(true, count));
+    }
+    assert!(!watch.tick(false, 5));
+    for _ in 0..5 {
+        assert!(!watch.tick(true, 5));
+    }
+    assert!(watch.tick(true, 5));
+    assert!(!watch.tick(true, 6));
+}

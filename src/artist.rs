@@ -15,6 +15,11 @@ impl Crate {
     /// and tracks but none for albums (an empty queue), so an album seeds
     /// from its first track.
     pub(crate) fn play_radio(&mut self, key: &str, title: String, cx: &mut Context<Self>) {
+        if crate::providers::external(key) {
+            self.say("Radio needs a Plex item");
+            cx.notify();
+            return;
+        }
         if let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == key).cloned() {
             self.playback.play_intent += 1;
             let intent = self.playback.play_intent;
@@ -152,9 +157,9 @@ impl Crate {
                 // Every track by the artist, not just the most played.
                 this.shuffle_artist(k5.clone(), n2.clone(), cx);
             })))
-            .child(pill("artist-radio", "Artist radio").on_click(cx.listener(move |this, _, _, cx| {
+            .when(!crate::providers::external(key), |d| d.child(pill("artist-radio", "Artist radio").on_click(cx.listener(move |this, _, _, cx| {
                 this.play_radio(&k3, format!("{n3} radio"), cx);
-            })))
+            }))))
             .child(pill("artist-mix", "Artist mix").on_click(cx.listener(move |this, _, _, cx| this.build_artist_mix(k4.clone(), n4.clone(), cx))))
             .child(self.pin_pill(
                 "artist-pin",

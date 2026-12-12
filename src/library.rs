@@ -87,7 +87,12 @@ impl Crate {
     pub(crate) fn refresh_library_order(&mut self, cx: &mut Context<Self>) {
         self.lib_gen += 1;
         if self.lib_sort == LibSort::Added && self.lib_filters.is_empty() {
-            self.catalog.set_order(None);
+            let order = self.plex.sources.as_ref().and_then(|lib| {
+                let index = lib.index();
+                (!index.duplicates.is_empty()).then(|| self.catalog.albums.iter().enumerate()
+                    .filter_map(|(i,a)| (!index.duplicates.contains(&a.rating_key)).then_some(i)).collect())
+            });
+            self.catalog.set_order(order);
             cx.notify();
             return;
         }
@@ -175,6 +180,11 @@ impl Crate {
         let moods: Vec<(String, String)> = home.map(|h| h.moods.clone()).unwrap_or_default();
         let genres: Vec<(String, String)> = home.map(|h| h.genres.clone()).unwrap_or_default();
         let this = cx.entity().downgrade();
+        let mut sources = Vec::new();
+        if let Some(lib) = &self.plex.sources {
+            if lib.plex { sources.push(("source=plex".into(), "Plex".into())); }
+            sources.extend(lib.sources.iter().map(|s| (format!("source={}", s.id()), s.name())));
+        }
         let add_btn = Button::new("lib-add-filter").ghost().label("+ Filter").dropdown_menu(move |menu, window, cx| {
             let pick = |kind: &'static str, items: Vec<(String, String)>, this: gpui::WeakEntity<Crate>| {
                 move |m: gpui_component::menu::PopupMenu, _: &mut Window, _: &mut Context<gpui_component::menu::PopupMenu>| {
@@ -192,9 +202,12 @@ impl Crate {
                 }
             };
             let rating = vec![("userRating>>=8".to_string(), "≥ 4★".to_string()), ("userRating>>=10".to_string(), "5★".to_string())];
-            menu.submenu("Genre", window, cx, pick("Genre", genres.clone(), this.clone()))
+            let mut menu = menu;
+            if !sources.is_empty() { menu = menu.submenu("Source", window, cx, pick("Source", sources.clone(), this.clone())); }
+            if !genres.is_empty() { menu = menu.submenu("Genre", window, cx, pick("Genre", genres.clone(), this.clone())); }
+            if !moods.is_empty() { menu = menu.submenu("Mood", window, cx, pick("Mood", moods.clone(), this.clone())); }
+            menu
                 .submenu("Decade", window, cx, pick("Decade", decades.clone(), this.clone()))
-                .submenu("Mood", window, cx, pick("Mood", moods.clone(), this.clone()))
                 .submenu("Rating", window, cx, pick("Rating", rating, this.clone()))
         });
 
@@ -239,7 +252,7 @@ impl Crate {
             .collect();
 
         let count = match self.catalog.order() {
-            Some(v) if !self.lib_filters.is_empty() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums.len())),
+            Some(v) if !self.lib_filters.is_empty() || v.len() != self.catalog.albums.len() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums.len())),
             _ => format!("{} albums", thousands(self.catalog.albums.len())),
         };
         div()
@@ -286,7 +299,7 @@ impl Crate {
                     .child(sort_btn),
             )
             .child(
-                div().flex().flex_wrap().items_center().gap(px(8.0)).children(chips).child(add_btn).when(!self.lib_filters.is_empty(), |d| {
+                div().flex().flex_wrap().items_center().gap(px(8.0)).children(chips).child(add_btn).when(self.plex.has_plex() && !self.lib_filters.is_empty() && self.lib_filters.iter().all(|f| f.kind != "Source"), |d| {
                     d.child(
                         div()
                             .id("lib-save-smart")
@@ -675,7 +688,7 @@ impl Crate {
     /// Fetches the albums' track lists on its own request (not the shared
     /// tracks channel), so opening an album isn't stuck behind a big batch.
     fn keep_selection_offline(&mut self, cx: &mut Context<Self>) {
-        let albums: Vec<crate::plex::Album> = self.selected_albums().into_iter().filter(|a| self.offline.index.get(&a.rating_key).is_none()).collect();
+        let albums: Vec<crate::plex::Album> = self.selected_albums().into_iter().filter(|a| !crate::providers::local_key(&a.rating_key) && self.offline.index.get(&a.rating_key).is_none()).collect();
         self.ui.selection.clear();
         if albums.is_empty() {
             cx.notify();

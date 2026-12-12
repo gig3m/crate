@@ -16,6 +16,37 @@ use std::{
 
 use symphonia::core::io::MediaSource;
 
+/// Cached tracks can be queued before the server identity check completes.
+#[derive(Default)]
+pub struct JellyfinAuth(std::sync::RwLock<Option<Option<String>>>);
+
+impl std::fmt::Debug for JellyfinAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JellyfinAuth")
+    }
+}
+
+impl JellyfinAuth {
+    pub fn set(&self, header: Option<String>) {
+        *self.0.write().unwrap() = Some(header);
+    }
+
+    pub fn header(&self) -> Option<String> {
+        self.0.read().unwrap().clone().flatten()
+    }
+
+    fn wait(&self, stop: &AtomicBool) -> anyhow::Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            if let Some(header) = self.0.read().unwrap().clone() {
+                return header.ok_or_else(|| anyhow::anyhow!("Jellyfin is offline"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("Jellyfin verification interrupted or timed out")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Source {
     File(PathBuf),
@@ -26,7 +57,7 @@ pub enum Source {
     /// carry a reliable one (Plex's transcoded MP3 has no Xing header).
     /// `start_ms` > 0: a transcode Plex starts at that point of the track
     /// (a seek), so the stream's first sample is there, not at 0:00.
-    Http { url: String, token: String, cache: PathBuf, prepare: Option<String>, len_ms: Option<u64>, start_ms: u64 },
+    Http { url: String, token: String, jellyfin: Option<Arc<JellyfinAuth>>, cache: PathBuf, prepare: Option<String>, len_ms: Option<u64>, start_ms: u64 },
 }
 
 impl Source {
@@ -61,6 +92,7 @@ impl Source {
         Some(Source::Http {
             url: url.replace("&offset=0&", &at),
             token: token.clone(),
+            jellyfin: None,
             // Its own name: a partial stream must never pass for the track.
             cache: cache.with_extension(format!("at{secs}.ogg")),
             prepare: Some(prepare.replace("&offset=0&", &at)),
@@ -164,7 +196,14 @@ impl Source {
             // decoded audio and refuse seeks past that guess. Unseekable
             // with no length, it estimates nothing; seeks scan forward from
             // the start, which is fine since every seek reopens the source.
-            Source::Http { url, token, cache, prepare: None, .. } => Ok(Box::new(Progressive::start(url, token, CLIENT, cache, stop)?)),
+            Source::Http { url, token, cache, prepare: None, jellyfin, .. } => {
+                let input = if let Some(auth) = jellyfin {
+                    Progressive::start(url, &auth.wait(&stop)?, "jellyfin", cache, stop)?
+                } else {
+                    Progressive::start(url, token, CLIENT, cache, stop)?
+                };
+                Ok(Box::new(input))
+            }
             Source::Http { url, token, cache, prepare: Some(prepare), .. } => {
                 // One transcode session per open, so a reopen (seek, restart)
                 // never shares a server-side job with an attempt being dropped.
@@ -382,7 +421,15 @@ impl Progressive {
         // (seek, restart) never share or truncate each other's file.
         // Request first, so a 404 or auth failure surfaces as itself.
         let http = plex_client();
-        let mut resp = http.get(url).header("X-Plex-Token", token).header("X-Plex-Client-Identifier", client).send()?.error_for_status()?;
+        fn authorized(r: reqwest::blocking::RequestBuilder, token: &str, client: &str) -> reqwest::blocking::RequestBuilder {
+            if client == "jellyfin" {
+                r.header("Authorization", token)
+            } else {
+                r.header("X-Plex-Token", token).header("X-Plex-Client-Identifier", client)
+            }
+        }
+        anyhow::ensure!(client != "jellyfin" || !token.is_empty(), "Jellyfin is offline");
+        let mut resp = authorized(http.get(url), token, client).send()?.error_for_status()?;
         anyhow::ensure!(resp.status() == reqwest::StatusCode::OK, "unexpected audio response: {}", resp.status());
         anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
         let (url, token, client) = (url.to_string(), token.to_string(), client.to_string());
@@ -395,7 +442,7 @@ impl Progressive {
         let validator = ["etag", "last-modified"]
             .iter()
             .find_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).filter(|v| !v.starts_with("W/")).map(|v| (*h, v.to_string())))
-            .filter(|_| client == CLIENT);
+            .filter(|_| client == CLIENT || (client == "jellyfin" && url.contains("static=true")));
         let n = ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let part = cache.with_extension(format!("part.{}.{n}", std::process::id()));
         if let Some(dir) = cache.parent() {
@@ -440,10 +487,7 @@ impl Progressive {
                                 if cancel2.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                                     anyhow::bail!("cancelled");
                                 }
-                                let r = http
-                                    .get(&url)
-                                    .header("X-Plex-Token", &token)
-                                    .header("X-Plex-Client-Identifier", &client)
+                                let r = authorized(http.get(&url), &token, &client)
                                     .header("Range", format!("bytes={got}-"))
                                     .header("If-Range", validator.as_str())
                                     .send();

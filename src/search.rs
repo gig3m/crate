@@ -3,7 +3,7 @@ use crate::{
     Crate, palette,
     plex::{SearchHit, SearchRequest},
 };
-mod local;
+pub(crate) mod local;
 
 use gpui::{AppContext, Context};
 use std::sync::{Arc, OnceLock};
@@ -92,8 +92,8 @@ impl Search {
             return false;
         }
         let palette::Item::Hit(hit) = item else { return false };
-        let query = palette::split_prefix(&self.query).1.to_lowercase();
-        local::rank(&hit.title.to_lowercase(), &query) == Some(3)
+        let query = local::fold(palette::split_prefix(&self.query).1);
+        local::rank(&local::fold(&hit.title), &query) == Some(3)
     }
 
     fn reveal(&mut self, selected: &palette::Item) {
@@ -111,7 +111,7 @@ impl Search {
     }
 
     fn merge(&mut self) {
-        let query = palette::split_prefix(&self.query).1.to_lowercase();
+        let query = local::fold(palette::split_prefix(&self.query).1);
         let mut seen = std::collections::HashSet::new();
         // Prefer Plex metadata (in particular artist portraits). Preserve
         // separate editions with the same title and distinct rating keys.
@@ -123,7 +123,7 @@ impl Search {
                 "album" => 1,
                 _ => 2,
             };
-            (local::rank(&hit.title.to_lowercase(), &query).unwrap_or(3), kind)
+            (local::rank(&local::fold(&hit.title), &query).unwrap_or(3), kind)
         });
     }
 }
@@ -183,10 +183,15 @@ impl Crate {
         let albums = self.catalog.albums.clone();
         let index = self.results.index.clone();
         let snapshot = index.clone();
+        let sources = self.plex.sources.as_ref().map(|lib|lib.index());
         self.results.local_pending = true;
         let lookup = cx.background_spawn(async move {
             let index = snapshot.get_or_init(|| local::Index::build(&albums));
-            index.find(&albums, &query, prefix == Some('@'))
+            let mut hits = index.find(&albums, &query, prefix == Some('@'));
+            if let Some(data) = sources {
+                hits.retain(|h| !data.duplicates.contains(&h.rating_key));
+            }
+            hits
         });
         self.results.local_task = Some(cx.spawn(async move |this, cx| {
             let hits = lookup.await;

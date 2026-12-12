@@ -562,7 +562,17 @@ impl Crate {
         // The server's album/artist hubs, one row each, as many cards as fit.
         let cols = self.home_cols();
         let card_w = self.home_card_w(cols);
-        let mut col = col.child(top).child(stations_section);
+        let mut col = col.when(self.plex.has_plex(), |d|d.child(top).child(stations_section));
+        if let Some(lib) = &self.plex.sources {
+            let errors = lib.status.read().unwrap();
+            if home.rows.is_empty() || !errors.is_empty() {
+                let msg = errors.first().cloned().unwrap_or_else(|| if self.catalog.library_fetching {
+                    "Scanning music sources…".into()
+                } else { "No albums yet. Add music or refresh your library.".into() });
+                col = col.child(div().flex().gap(px(12.0)).items_center().child(div().text_color(rgb(t.text2)).child(msg))
+                    .child(Self::chip(("rescan",0), "Refresh library".into(), false,t).on_click(cx.listener(|this,_,_,cx|{this.reload_library();cx.notify();}))));
+            }
+        }
         if let Some(mixes) = self.mixes_section(home, cols, card_w, t, cx) {
             col = col.child(mixes);
         }

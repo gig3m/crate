@@ -524,7 +524,7 @@ impl Crate {
                 AudioEvent::TrackStarted { index, label, source_rate, bits, at_us, gain, .. } => {
                     // The engine's queue must match ours, or the UI shows the wrong track.
                     let want = now.tracks.get(now.start_idx + index).and_then(|t| t.part_key.split('/').nth(3)).unwrap_or("?");
-                    if !label.contains(&format!("part-{want}.")) {
+                    if want != "?" && !label.contains(&format!("part-{want}.")) {
                         eprintln!("[crate] queue mismatch at {}: engine opened {label}, expected part {want}", now.start_idx + index);
                     } else if std::env::var_os("CRATE_TRACE").is_some() {
                         eprintln!("[crate] engine opened {label} for #{}", now.start_idx + index);
@@ -756,7 +756,7 @@ impl Crate {
     }
 }
 
-fn seek_position(ms: u64, len: u64) -> u64 {
+pub(crate) fn seek_position(ms: u64, len: u64) -> u64 {
     if len > 0 { ms.min(len.saturating_sub(1000)) } else { ms }
 }
 

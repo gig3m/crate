@@ -3,6 +3,16 @@
 use crate::plex::{Album, SearchHit};
 use std::collections::HashSet;
 
+// Canonical decomposition handles precomposed and combining accents alike.
+// Keep marks outside the common accent block (e.g. Indic vowel signs).
+pub(crate) fn fold(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.to_lowercase().nfd().filter(|c| !matches!(c, '\u{300}'..='\u{36f}')).collect()
+}
+
 struct Entry {
     album: usize,
     name: String,
@@ -21,17 +31,17 @@ impl Index {
         let mut keys = HashSet::new();
         for (album, a) in albums.iter().enumerate() {
             if !a.artist_key.is_empty() && !a.artist.is_empty() && artists.insert(&a.artist_key) {
-                index.artists.push(Entry { album, name: a.artist.to_lowercase() });
+                index.artists.push(Entry { album, name: fold(&a.artist) });
             }
             if !a.rating_key.is_empty() && !a.title.is_empty() && keys.insert(&a.rating_key) {
-                index.albums.push(Entry { album, name: a.title.to_lowercase() });
+                index.albums.push(Entry { album, name: fold(&a.title) });
             }
         }
         index
     }
 
     pub(super) fn find(&self, albums: &[Album], query: &str, artists_only: bool) -> Vec<SearchHit> {
-        let query = query.to_lowercase();
+        let query = fold(query);
         let mut hits = Vec::new();
         for (artist, entries) in [(true, &self.artists), (false, &self.albums)] {
             if artists_only && !artist {
@@ -77,9 +87,10 @@ impl Index {
 
 // Exact titles, prefixes, substrings, then a single typo in a name or word.
 // Short queries use literal matching to avoid swamping real results.
-pub(super) fn rank(name: &str, query: &str) -> Option<usize> {
+pub(crate) fn rank(name: &str, query: &str) -> Option<usize> {
     // Match the library’s article-insensitive ordering without losing
     // literal searches for "the" itself.
+    if query.trim().is_empty() { return None; }
     let bare = name.strip_prefix("the ").unwrap_or(name);
     if name == query || bare == query {
         Some(0)
@@ -88,12 +99,29 @@ pub(super) fn rank(name: &str, query: &str) -> Option<usize> {
     } else if name.contains(query) {
         Some(2)
     } else if query.chars().nth(3).is_some()
-        && (one_edit(name, query) || name.split_whitespace().any(|word| one_edit(word, query)))
+        && (one_edit(name, query) || word_match(name, query))
     {
         Some(3)
     } else {
         None
     }
+}
+
+// Try consecutive words without allocating a vector per catalog entry.
+fn word_match(name: &str, query: &str) -> bool {
+    let mut terms = query.split_whitespace();
+    let Some(first) = terms.next() else { return false };
+    let matches = |word: &str, term: &str| word == term || (term.chars().nth(3).is_some() && one_edit(word, term));
+    let mut words = name.split_whitespace();
+    while let Some(word) = words.next() {
+        if matches(word, first) {
+            let mut rest = words.clone();
+            if terms.clone().all(|term| rest.next().is_some_and(|w| matches(w, term))) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Reject impossible UTF-8 byte lengths before comparing Unicode scalars.
@@ -125,6 +153,7 @@ mod tests {
 
     fn album(i: usize) -> Album {
         Album {
+            added_at: 0,
             rating_key: i.to_string(),
             artist_key: format!("a{}", i / 5),
             title: format!("Record number {i}"),
@@ -132,6 +161,17 @@ mod tests {
             year: String::new(),
             thumb: format!("cover{i}"),
         }
+    }
+
+    #[test]
+    fn accents_and_multiple_typos_preserve_literal_priority() {
+        assert_eq!(fold("BÉYONCÉ"), fold("Beyonce\u{301}"));
+        assert_eq!(rank(&fold("Sigur Rós"), &fold("sigur ros")), Some(0));
+        assert_eq!(rank("the dark side of the moon", "drak sied"), Some(3));
+        assert_eq!(rank("the dark side of the moon", "dark side"), Some(1));
+        assert_eq!(rank("the dark side of the moon", "drak moon"), None);
+        assert_eq!(rank("the dark side of the moon", "sied on"), None);
+        assert_eq!(rank("anything", &fold("\u{301}")), None);
     }
 
     #[test]

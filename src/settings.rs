@@ -277,8 +277,7 @@ impl Crate {
             .into_any_element()
     }
 
-    /// At launch: say so when the saved output isn't connected (PipeWire
-    /// then plays to the system default until it's back).
+    /// At launch: say so when the saved output isn't connected.
     pub(crate) fn check_saved_output(&mut self, cx: &mut Context<Self>) {
         let Some(want) = self.playback.target.clone() else { return };
         let task = cx.background_spawn(async { read_audio_info() });
@@ -286,7 +285,8 @@ impl Crate {
             let Ok(info) = task.await else { return };
             if !info.sinks.iter().any(|(n, _)| *n == want) {
                 this.update(cx, |this, cx| {
-                    this.say(format!("Your saved output ({want}) isn't connected: playing to the system default"));
+                    if this.playback.target.as_ref() != Some(&want) { return; }
+                    this.say(format!("Your saved output ({want}) isn't connected. Reconnect it or choose another output in Settings."));
                     cx.notify();
                 })
                 .ok();
@@ -352,7 +352,8 @@ impl Crate {
         {
             let (idx, ms, paused) = (n.idx, n.elapsed_ms, n.paused);
             self.playback.start_paused = paused;
-            self.play_from(idx, ms, cx);
+            let to = crate::playback::seek_position(ms, n.tracks[idx].duration_ms);
+            self.play_from(idx, to, cx);
         }
         cx.notify();
     }
@@ -588,6 +589,7 @@ impl Crate {
             )
             .child(div().p(px(3.0)).rounded(px(9.0)).border_1().border_color(rgb(t.raised)).bg(rgb(t.base)).flex().gap(px(2.0)).children(q_segs))
             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).child(match (remote, kbps) {
+                (_, _) if self.plex.sources.is_some() => "Local files and LAN streams play directly. Remote limits use MP3 on Jellyfin and Opus on Plex.".into(),
                 (false, _) => "Connected on this network: every track plays as the original file.".to_string(),
                 (true, 0) => "Connected remotely, playing original files.".to_string(),
                 (true, k) => format!("Connected remotely: Plex converts tracks to Opus at about {k} kbps (not bit-perfect, still gapless). Applies from the next track."),

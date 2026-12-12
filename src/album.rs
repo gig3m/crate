@@ -307,7 +307,7 @@ impl Crate {
                     this.start_queue(format!("{} (shuffled)", a2.title), None, tr, 0, cx);
                 }
             })))
-            .child({
+            .when(!crate::providers::external(&album.rating_key), |d| d.child({
                 let a4 = album.clone();
                 div()
                     .id("album-sonic")
@@ -327,7 +327,7 @@ impl Crate {
                     .child(icons::icon("sonic", 16.0, t.discovery))
                     .child("Sonically similar")
                     .on_click(cx.listener(move |this, _, _, cx| this.open_album_sonic_mix(a4.clone(), cx)))
-            })
+            }))
             .child(self.playlist_menu("album-add-playlist", vec![album.rating_key.clone()], album.title.clone(), cx))
             .child(self.pin_pill(
                 "album-pin",
@@ -335,7 +335,7 @@ impl Crate {
                 t,
                 cx,
             ))
-            .child({
+            .when(!crate::providers::local_key(&album.rating_key), |d| d.child({
                 // Keep offline: green when kept, progress while downloading.
                 let kept = self.offline.index.get(&album.rating_key).cloned();
                 let job = self.offline.job.as_ref().filter(|j| j.key == album.rating_key);
@@ -376,7 +376,7 @@ impl Crate {
                     .when(kept.as_ref().is_some_and(|k| k.complete), |d| {
                         d.child(div().font_family(MONO).text_size(px(12.0)).text_color(rgb(t.healthy)).child("offline"))
                     })
-            })
+            }))
             .child(div().flex_1())
             .when(detail.is_some(), |d| d.child({
                 let k = album.rating_key.clone();

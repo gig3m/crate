@@ -1,9 +1,9 @@
 # Crate
 
-A Plex music player for the Linux desktop, built for [Omarchy](https://omarchy.org)
+A Plex, Jellyfin and local music player for the Linux desktop, built for [Omarchy](https://omarchy.org)
 (Arch + Hyprland) and at home on any Wayland or X11 desktop with PipeWire.
 
-Crate plays your own Plex music library with a native GPU-rendered interface,
+Crate brings your music libraries together with a native GPU-rendered interface,
 gapless and bit-perfect playback through PipeWire, and the parts of Plex that
 make a big library fun: radio, sonic similarity, mixes, lyrics and history.
 
@@ -26,8 +26,7 @@ make a big library fun: radio, sonic similarity, mixes, lyrics and history.
   reorder, remove, clear and "stop after this track / album", live
   visualizers on the track bar.
 - **Away from home**: streams originals on your LAN or tailnet; elsewhere,
-  Plex transcodes to Opus at a quality you pick, still gapless. Seeks start
-  the transcode at the seek point.
+  optional remote quality limits request Opus from Plex or MP3 from Jellyfin.
 - **Offline**: keep albums on disk; they play even when the server can't be
   reached.
 - **Desktop citizen**: MPRIS (media keys, the Omarchy bar), follows your
@@ -44,8 +43,8 @@ Requirements: a 64-bit Linux desktop (x86_64 or aarch64; Wayland or X11)
 with glibc 2.39 or newer (Arch, Fedora 40+, Ubuntu 24.04+, Debian 13+) and **PipeWire**, the
 **Opus** and **xkbcommon** libraries (`pipewire opus libxkbcommon-x11` on Arch,
 `libpipewire-0.3-0 libopus0 libxkbcommon-x11-0` on Debian/Ubuntu), a GPU with
-Vulkan, and a Plex Media Server with a music library. Plex Pass unlocks sonic analysis, which the
-"sonically similar" features use.
+Vulkan, and music in a local folder, Plex or Jellyfin. Plex Pass unlocks
+sonic analysis on compatible Plex servers.
 
 ### One line
 
@@ -72,45 +71,87 @@ packaging/install.sh            # or: packaging/install.sh --uninstall
 
 ## First run
 
-Crate opens a sign-in screen: **Sign in with Plex** shows a code you approve in
-your browser, then you pick a server and a music library. (You can also enter a
-server address and token by hand.) The sign-in is saved to
-`~/.config/crate/account.toml` (readable only by you).
+Choose a music source. To add another, choose **Music sources…** from
+the gear menu. This closes the player and opens setup. You can also run
+`crate-player --sources` with the player closed.
 
-Crate contacts plex.tv for sign-in and discovery and your Plex server for music.
+- **Local folder** — Enter an absolute path. Crate scans subfolders for
+  FLAC, ALAC, MP3, AAC, Vorbis, Opus and WAV files. It reads tags and
+  embedded JPEG or PNG covers, and checks for folder art such as
+  `cover.jpg`. Symlinks are skipped. Removing a source preserves the files.
+- **Jellyfin** — Enter the server URL, username and password. Include the
+  base path if there is one. Remote servers require HTTPS. On a trusted LAN,
+  HTTP sends the password and session token in clear text. Crate saves the
+  session token and server details in `~/.config/crate/sources.toml` with
+  owner-only permissions. Removing the source forgets the local sign-in.
+- **Sign in with Plex** — Approve the code in your browser and select a music
+  library. You can also enter a server address and token by hand. Crate
+  saves the account in `~/.config/crate/account.toml` with owner-only
+  permissions. It contacts plex.tv for sign-in and discovery.
+
+Use **Albums → + Filter → Source** to browse one collection. In a combined
+library, Crate prefers a unique local lossless copy when track metadata and
+duration match. It groups matching Jellyfin and local albums when every
+track matches in order and the release years agree. The source filter
+keeps the individual editions accessible. Plex radio and sonic analysis
+require Plex items.
+
+A playlist containing tracks from one Jellyfin server is created there.
+Plex-only playlists stay on Plex. Local and mixed playlists, local ratings
+and listening history are saved in Crate's SQLite catalog. Rating a
+Jellyfin item marks it as a favorite. Clearing the rating removes the
+favorite. Playback progress is reported to the track’s server.
+
 The optional AutoEQ browser downloads its index and selected profiles from
 GitHub (raw.githubusercontent.com). Plays, ratings and playlist changes are written to your server like
 any Plex player's, so they show up in other Plex apps (and Last.fm, if your
 server scrobbles).
 
 Crate keeps pins, the resume queue and streaming caches separate for each
-server, library and sign-in token. A new token starts a fresh set. Older
+Plex account, library and set of Jellyfin users. Changing a Plex token or
+adding or removing a Jellyfin account selects a separate set of saved state,
+including the SQLite catalog and offline index. Restoring the previous
+account combination makes its data available again. Older
 unscoped pins and resume files stay in `~/.config/crate` and are not imported
 automatically. If the old queue and pins belong to the saved sign-in, close
 Crate and run `crate-player --import-legacy`. It copies the original files into
 the saved library and skips any file already present there. This command
 ignores environment sign-in overrides. Albums you explicitly keep offline
-remain stored per server.
+remain on disk until removed.
 
-If Crate can't verify the server at startup, it opens offline. Restart Crate
-when the server is reachable to reconnect.
+If Crate can't verify Plex at startup, it opens offline and retries
+automatically. Crate checks the saved server ID before reconnecting. With
+a manual address and no server ID, it checks for a Plex identity at that
+address. Reconnecting refreshes Home and the library and resumes downloads.
+
+## Audio output
+
+System default follows PipeWire routing. If you select a specific device,
+Crate asks PipeWire to keep playback on that device. If output is lost,
+reconnect the device or choose another in Settings, then press **Play**
+to resume from the saved position.
 
 ## Library refresh and offline files
 
-Crate shows the cached catalog while fetching updates from Plex. Once the
+Choose **Refresh library** in the gear menu to scan all sources. Crate
+shows the cached catalog while checking for updates. Once the
 catalog is ten minutes old, returning to Crate or opening Albums or Artists
 triggers a background refresh. A failed refresh leaves the current list in place.
 
 On the Offline page, choose **Check files** when downloads are idle to find
-missing or empty files. Choose **Retry** on an affected album to download
-missing tracks. If you reconnect a drive, run **Check files** again to
-recognize restored files. The check does not decode audio or verify checksums.
+missing, unreadable, truncated or changed tracks. Crate compares each file with the size
+and SHA-256 checksum recorded during download. The first check of older files
+records a baseline and cannot detect earlier corruption. Choose **Retry**
+on an affected album to replace missing or damaged tracks. After reconnecting
+a drive, run **Check files** again to recognize restored files.
 
 ## Search
 
-Press **Ctrl K** to search cached album titles and artist names as you type.
-Start with `@` to search artists only. Queries of four or more characters
-also match a name or word with a single typo, including swapped letters.
+Press **Ctrl K** to search cached albums and artists, local and Jellyfin
+tracks, and results from Plex.
+Start with `@` to search artists only. Local search ignores accents and allows
+one typo per word of four or more characters, including swapped letters.
+For example, “drak sied” finds “The Dark Side of the Moon”.
 While Plex is still searching, use an arrow key to select a possible match
 before pressing Enter, or click the match directly.
 

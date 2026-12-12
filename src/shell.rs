@@ -132,6 +132,7 @@ impl Crate {
                     .child(div().text_size(px(20.0)).font_weight(FontWeight::BOLD).text_color(rgb(t.text_strong)).child("crate")),
             );
         for &(id, label, ic, key) in NAV_PRIMARY {
+            if id == "stations" && !self.plex.has_plex() { continue; }
             nav = nav.child(item(id, label, ic, key, cx));
         }
         nav = nav.child(section("Library"));
@@ -299,11 +300,13 @@ impl Crate {
         use gpui_component::{button::{Button, ButtonVariants}, menu::{DropdownMenu, PopupMenuItem}};
         let this = cx.entity().downgrade();
         let mode = self.theme_mode;
+        let has_plex = self.plex.has_plex();
         Button::new("settings-cog")
             .ghost()
             .child(icons::icon("settings", 18.0, t.text2))
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 let open = this.clone();
+                let refresh = this.clone();
                 let crate_t = this.clone();
                 let omarchy_t = this.clone();
                 let audio = this.clone();
@@ -323,7 +326,15 @@ impl Crate {
                     audio.update(cx, |this, cx| this.open_output_settings(cx)).ok();
                 }))
                 .separator()
-                .item(PopupMenuItem::new("Sign out of Plex").on_click(move |_, _, cx| {
+                .item(PopupMenuItem::new("Refresh library").on_click(move |_, _, cx| {
+                    refresh.update(cx, |this, cx| {this.reload_library(); this.say("Refreshing music sources…"); cx.notify();}).ok();
+                }))
+                .item(PopupMenuItem::new("Music sources…").on_click(move |_, _, cx| {
+                    if let Ok(exe) = std::env::current_exe() && std::process::Command::new(exe).arg("--sources").spawn().is_ok() {
+                        cx.quit();
+                    }
+                }))
+                .when(has_plex, |menu| menu.item(PopupMenuItem::new("Sign out of Plex").on_click(move |_, _, cx| {
                     // Forget the stored sign-in and relaunch into the sign-in screen.
                     match crate::account::remove() {
                         Ok(()) => {
@@ -334,7 +345,7 @@ impl Crate {
                         }
                         Err(e) => eprintln!("[crate] couldn't sign out: {e}"),
                     }
-                }))
+                })))
             })
             .into_any_element()
     }

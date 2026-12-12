@@ -1,6 +1,7 @@
 //! Catalog, search, metadata, listening history and sonic recommendations.
 use super::{Album, Client, Envelope, Gain, HubEnvelope, Meta, Track, client::urlencode};
 use anyhow::Context as _;
+use crate::providers::external;
 
 #[derive(Clone, Debug)]
 pub struct SearchHit {
@@ -178,16 +179,17 @@ impl Client {
     }
 
     /// Album rating keys matching a library filter, e.g. `decade=1990` or `mood=17889`.
-    pub async fn album_keys_where(&self, section: &str, filter: &str) -> anyhow::Result<Vec<String>> {
+    pub async fn plex_album_keys_where(&self, section: &str, filter: &str) -> anyhow::Result<Vec<String>> {
         Ok(self.album_listing(section, filter).await?.into_iter().map(|m| m.rating_key).collect())
     }
 
     pub async fn tracks(&self, album_key: &str) -> anyhow::Result<Vec<Track>> {
+        if external(album_key) { return self.library()?.tracks(album_key); }
         let env: Envelope = self.get(&format!("/library/metadata/{album_key}/children")).await?.json().await.context("decoding tracks")?;
         Ok(env.mc.metadata.into_iter().filter_map(Meta::into_track).collect())
     }
 
-    pub async fn search(&self, query: &str, section: &str) -> anyhow::Result<Vec<SearchHit>> {
+    pub async fn plex_search(&self, query: &str, section: &str) -> anyhow::Result<Vec<SearchHit>> {
         let q = urlencode(query);
         let env: HubEnvelope =
             self.get(&format!("/hubs/search?query={q}&sectionId={section}&limit=8")).await?.json().await.context("decoding search")?;
@@ -222,6 +224,15 @@ impl Client {
     /// Edition facts for album pages: (album key, track count, card format).
     /// Track counts come only with per-album metadata (not the library list).
     pub async fn edition_info(&self, keys: Vec<String>) -> anyhow::Result<Vec<(String, u32, String)>> {
+        if keys.iter().any(|k| external(k)) {
+            let mut out = Vec::new();
+            for key in keys {
+                let count = self.tracks(&key).await.unwrap_or_default().len();
+                let format = self.album_format_short(&key).await.unwrap_or_default();
+                out.push((key, count as u32, format));
+            }
+            return Ok(out);
+        }
         let v: serde_json::Value = self.get(&format!("/library/metadata/{}", keys.join(","))).await?.json().await.context("editions")?;
         let counts: std::collections::HashMap<String, u32> = v["MediaContainer"]["Metadata"]
             .as_array()
@@ -266,6 +277,7 @@ impl Client {
     /// Loudness analysis for these tracks, from batched metadata requests.
     /// Tracks Plex hasn't analyzed come back as `Gain::default()`.
     pub async fn track_gains(&self, keys: Vec<String>) -> anyhow::Result<Vec<(String, Gain)>> {
+        let keys: Vec<_> = keys.into_iter().filter(|k| !external(k)).collect();
         let num = |v: &serde_json::Value| {
             v.as_str().and_then(|x| x.parse::<f32>().ok()).or(v.as_f64().map(|f| f as f32)).filter(|f| f.is_finite())
         };
@@ -303,6 +315,7 @@ impl Client {
 
     /// An album's format, read from its first track's audio stream.
     pub async fn album_format_short(&self, album_key: &str) -> anyhow::Result<String> {
+        if external(album_key) { return Ok(self.library()?.index().format(album_key)); }
         let env: serde_json::Value = self
             .get(&format!("/library/metadata/{album_key}/children?X-Plex-Container-Start=0&X-Plex-Container-Size=1"))
             .await?
@@ -341,7 +354,12 @@ impl Client {
     /// that fails is skipped (and logged); keys a reply leaves out (gone
     /// from the library) count as unrated.
     pub async fn ratings(&self, keys: Vec<String>) -> anyhow::Result<Vec<(String, Option<f32>)>> {
+        let (extras, keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|k| external(k));
         let mut out = Vec::new();
+        for key in extras {
+            let rating = self.library()?.rating(&key)?;
+            out.push((key, rating));
+        }
         let mut last_err = None;
         for chunk in keys.chunks(50) {
             let env: anyhow::Result<Envelope> =
@@ -364,7 +382,7 @@ impl Client {
         }
     }
 
-    pub async fn history(&self, section: &str, n: usize) -> anyhow::Result<Vec<HistoryItem>> {
+    pub async fn plex_history(&self, section: &str, n: usize) -> anyhow::Result<Vec<HistoryItem>> {
         let res = self.first_page(&format!("/status/sessions/history/all?librarySectionID={section}&sort=viewedAt:desc"), n).send().await?;
         anyhow::ensure!(res.status().is_success(), "history -> {}", res.status());
         let v: serde_json::Value = res.json().await.context("history")?;
@@ -387,7 +405,7 @@ impl Client {
     }
 
     /// The library's most played tracks with their play counts.
-    pub async fn top_tracks(&self, section: &str, n: usize) -> anyhow::Result<Vec<(Track, u64)>> {
+    pub async fn plex_top_tracks(&self, section: &str, n: usize) -> anyhow::Result<Vec<(Track, u64)>> {
         let res = self.first_page(&format!("/library/sections/{section}/all?type=10&sort=viewCount:desc"), n).send().await?;
         anyhow::ensure!(res.status().is_success(), "top tracks -> {}", res.status());
         let env: Envelope = res.json().await.context("top tracks")?;
@@ -410,6 +428,7 @@ impl Client {
         section: &str,
         artist_key: &str,
     ) -> anyhow::Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
+        if external(artist_key) { return Ok(Default::default()); }
         let fp = format!("/library/sections/{section}/format?type=9");
         let sp = format!("/library/sections/{section}/subformat?type=9");
         let (formats, subformats) = tokio::join!(self.directory(&fp), self.directory(&sp));
@@ -440,20 +459,24 @@ impl Client {
     }
 
     pub async fn nearest_tracks(&self, key: &str, limit: usize) -> anyhow::Result<Vec<Track>> {
+        if external(key) { return Ok(Vec::new()); }
         Ok(self.nearest_meta(key, limit).await?.into_iter().filter_map(Meta::into_track).collect())
     }
 
     pub async fn nearest_albums(&self, key: &str, limit: usize) -> anyhow::Result<Vec<Album>> {
+        if external(key) { return Ok(Vec::new()); }
         Ok(self.nearest_meta(key, limit).await?.into_iter().map(Meta::into_album).collect())
     }
 
     /// (artist key, name, photo)
     pub async fn nearest_artists(&self, key: &str, limit: usize) -> anyhow::Result<Vec<(String, String, String)>> {
+        if external(key) { return Ok(Vec::new()); }
         Ok(self.nearest_meta(key, limit).await?.into_iter().map(|m| (m.rating_key, m.title, m.thumb.unwrap_or_default())).collect())
     }
 
     /// Sonic Adventure: a path of tracks from `start` to `end`, step by sonic step.
     pub async fn sonic_path(&self, section: &str, start: &str, end: &str) -> anyhow::Result<Vec<Track>> {
+        anyhow::ensure!(!external(start) && !external(end), "Sonic paths need two Plex tracks");
         let env: Envelope = self
             .get(&format!("/library/sections/{section}/computePath?startID={start}&endID={end}"))
             .await?
@@ -499,6 +522,7 @@ impl Client {
     }
 
     pub async fn album_detail(&self, key: &str) -> anyhow::Result<AlbumDetail> {
+        if external(key) { return self.library()?.album_detail(key); }
         let (mp, kp) = (format!("/library/metadata/{key}"), format!("/library/metadata/{key}/children"));
         let (meta, kids) = tokio::join!(self.get(&mp), self.get(&kp));
         let meta: serde_json::Value = meta?.json().await.context("album")?;
@@ -553,6 +577,7 @@ impl Client {
     /// Everything Now Playing shows about one track: loudness envelope
     /// (0..1 over `points`), file, plays, loudness and timed lyrics.
     pub async fn track_detail(&self, rating_key: &str, points: usize) -> anyhow::Result<TrackDetail> {
+        if external(rating_key) { return self.library()?.track_detail(rating_key); }
         let v: serde_json::Value = self.get(&format!("/library/metadata/{rating_key}")).await?.json().await.context("track")?;
         let m = &v["MediaContainer"]["Metadata"][0];
         let media = &m["Media"][0];
@@ -604,6 +629,7 @@ impl Client {
 
     /// Every track by the artist (up to 3000), album by album.
     pub async fn artist_tracks(&self, section: &str, key: &str) -> anyhow::Result<Vec<Track>> {
+        if external(key) { return self.library()?.tracks(key); }
         let env: Envelope = self
             .get(&format!("/library/sections/{section}/all?type=10&artist.id={key}&sort=album.year,album.titleSort,index&X-Plex-Container-Start=0&X-Plex-Container-Size=3000"))
             .await?
@@ -614,6 +640,7 @@ impl Client {
     }
 
     pub async fn artist(&self, key: &str, section: &str) -> anyhow::Result<ArtistInfo> {
+        if external(key) { return self.library()?.index().artist(key); }
         let meta: serde_json::Value = self.get(&format!("/library/metadata/{key}")).await?.json().await.context("artist")?;
         let m = &meta["MediaContainer"]["Metadata"][0];
         anyhow::ensure!(m.is_object(), "no such artist");
@@ -656,6 +683,7 @@ impl Client {
     /// this, so it comes from search, which matches track titles only (so in
     /// practice: "(feat. <name>)" credits). Best effort, up to 50 matches.
     pub async fn appears_on(&self, key: &str, name: &str, section: &str) -> anyhow::Result<Vec<String>> {
+        if external(key) { return Ok(Vec::new()); }
         if name.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -689,6 +717,16 @@ impl Client {
     /// (this artist, then each similar one in turn). Fetched together; a
     /// similar artist that fails is skipped, the main one failing is an error.
     pub async fn artist_mix(&self, section: &str, keys: Vec<String>, per: usize) -> anyhow::Result<Vec<Track>> {
+        if keys.iter().any(|k| external(k)) {
+            let mut result = vec![];
+            for key in keys {
+                let mut tracks = self.artist_tracks(section, &key).await?;
+                crate::shuffle(&mut tracks);
+                result.extend(tracks.into_iter().take(per));
+            }
+            crate::shuffle(&mut result);
+            return Ok(result);
+        }
         let mut set = tokio::task::JoinSet::new();
         for (i, k) in keys.iter().enumerate() {
             let (c, k, section) = (self.clone(), k.clone(), section.to_string());

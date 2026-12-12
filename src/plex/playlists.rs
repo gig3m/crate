@@ -2,6 +2,7 @@
 use super::{Client, Meta, Track, client::urlencode, client_id};
 use anyhow::Context as _;
 use reqwest::Method;
+use crate::providers::{external, lists::Edit};
 
 #[derive(Clone, Debug, Default)]
 pub struct PlaylistDetail {
@@ -29,8 +30,17 @@ pub struct Playlist {
     pub thumb: String,
 }
 impl Client {
+    pub(crate) async fn plex_list_item(&self, key: &str) -> anyhow::Result<Vec<Track>> {
+        anyhow::ensure!(key.bytes().all(|c| c.is_ascii_digit()), "Invalid Plex item");
+        let env: super::Envelope = self.get(&format!("/library/metadata/{key}")).await?.json().await?;
+        let meta = env.mc.metadata.into_iter().next().context("Missing Plex item")?;
+        if let Some(track) = meta.into_track() { return Ok(vec![track]); }
+        self.tracks(key).await
+    }
+
     /// The first `limit` tracks of a playlist.
     pub async fn playlist_tracks(&self, rating_key: &str, limit: usize) -> anyhow::Result<Vec<Track>> {
+        if external(rating_key) { return Ok(self.library()?.playlist(rating_key, limit).await?.tracks); }
         let res = self.first_page(&format!("/playlists/{rating_key}/items"), limit).send().await?;
         anyhow::ensure!(res.status().is_success(), "playlist {rating_key} -> {}", res.status());
         let v: serde_json::Value = res.json().await.context("playlist")?;
@@ -51,6 +61,7 @@ impl Client {
     /// A playlist's header and items (up to `limit`), with each item's
     /// playlist item id (what removing it needs).
     pub async fn playlist_detail(&self, key: &str, limit: usize) -> anyhow::Result<PlaylistDetail> {
+        if external(key) { return self.library()?.playlist(key, limit).await; }
         let (mp, ip) = (format!("/playlists/{key}"), format!("/playlists/{key}/items"));
         let items = async {
             let res = self
@@ -104,11 +115,13 @@ impl Client {
 
     /// Rename a playlist.
     pub async fn rename_playlist(&self, playlist: &str, title: &str) -> anyhow::Result<()> {
+        if external(playlist) { return self.library()?.edit(playlist, Edit::Rename(title)).await; }
         self.edit_playlist(Method::PUT, &format!("/playlists/{playlist}?title={}", urlencode(title))).await
     }
 
     /// Delete a playlist (its tracks stay in the library).
     pub async fn delete_playlist(&self, playlist: &str) -> anyhow::Result<()> {
+        if external(playlist) { return self.library()?.edit(playlist, Edit::Delete).await; }
         self.edit_playlist(Method::DELETE, &format!("/playlists/{playlist}")).await
     }
 
@@ -116,12 +129,14 @@ impl Client {
     /// item id), or to the top when `None`. Plex also puts it at the top
     /// for an `after` it doesn't know, so pass ids from the current order.
     pub async fn move_playlist_item(&self, playlist: &str, item_id: u64, after: Option<u64>) -> anyhow::Result<()> {
+        if external(playlist) { return self.library()?.edit(playlist, Edit::Move(item_id, after)).await; }
         let q = after.map(|a| format!("?after={a}")).unwrap_or_default();
         self.edit_playlist(Method::PUT, &format!("/playlists/{playlist}/items/{item_id}/move{q}")).await
     }
 
     /// Remove one item (by playlist item id) from a regular playlist.
     pub async fn remove_from_playlist(&self, playlist: &str, item_id: u64) -> anyhow::Result<()> {
+        if external(playlist) { return self.library()?.edit(playlist, Edit::Remove(item_id)).await; }
         self.edit_playlist(Method::DELETE, &format!("/playlists/{playlist}/items/{item_id}")).await
     }
 
@@ -145,6 +160,7 @@ impl Client {
     /// A new playlist of these items (albums add all their tracks).
     /// Returns (rating key, track count).
     pub async fn create_playlist(&self, title: &str, keys: &[String]) -> anyhow::Result<(String, u64)> {
+        if keys.iter().any(|k| external(k)) { return self.write_list(Some(title), "", keys).await; }
         anyhow::ensure!(!keys.is_empty(), "nothing to add");
         let uri = self.library_uri(&format!("/library/metadata/{}", keys.join(","))).await?;
         let v = self.send_playlist(Method::POST, &format!("/playlists?type=audio&smart=0&title={}&uri={uri}", urlencode(title))).await?;
@@ -156,6 +172,7 @@ impl Client {
     /// filled in chunks (keeps each request URL short for long queues).
     /// Returns (rating key, track count).
     pub async fn create_playlist_chunked(&self, title: &str, keys: &[String]) -> anyhow::Result<(String, u64)> {
+        if keys.iter().any(|k| external(k)) { return self.write_list(Some(title), "", keys).await; }
         const CHUNK: usize = 200;
         let (first, rest) = keys.split_at(keys.len().min(CHUNK));
         let (key, mut n) = self.create_playlist(title, first).await.context("couldn't create it")?;
@@ -170,6 +187,8 @@ impl Client {
 
     /// Append these items to a (non-smart) playlist; returns tracks added.
     pub async fn add_to_playlist(&self, playlist: &str, keys: &[String]) -> anyhow::Result<u64> {
+        if external(playlist) { return Ok(self.write_list(None, playlist, keys).await?.1); }
+        anyhow::ensure!(!keys.iter().any(|k| external(k)), "Only Plex items can be added to a Plex playlist");
         anyhow::ensure!(!keys.is_empty(), "nothing to add");
         let uri = self.library_uri(&format!("/library/metadata/{}", keys.join(","))).await?;
         let v = self.send_playlist(Method::PUT, &format!("/playlists/{playlist}/items?uri={uri}")).await?;
@@ -194,7 +213,7 @@ impl Client {
     }
 
     /// Audio playlists, most recently played first.
-    pub async fn playlists(&self) -> anyhow::Result<Vec<Playlist>> {
+    pub async fn plex_playlists(&self) -> anyhow::Result<Vec<Playlist>> {
         let v: serde_json::Value =
             self.get("/playlists?playlistType=audio&sort=lastViewedAt:desc").await?.json().await.context("playlists")?;
         let items = v["MediaContainer"]["Metadata"].as_array().cloned().unwrap_or_default();

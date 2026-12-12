@@ -279,6 +279,7 @@ mod tests {
 
     fn album(id: &str) -> Album {
         Album {
+            added_at: 0,
             rating_key: id.into(),
             artist_key: String::new(),
             title: String::new(),

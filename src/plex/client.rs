@@ -5,9 +5,10 @@ use reqwest::{Method, RequestBuilder};
 
 #[derive(Clone)]
 pub struct Client {
-    pub base: String,
-    pub token: String,
+    // Workers created offline all acquire the verified address and token together.
+    endpoint: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
     http: reqwest::Client,
+    pub(crate) sources: Option<std::sync::Arc<crate::providers::Library>>,
 }
 
 /// The error means the server couldn't be reached (refused, no route,
@@ -28,11 +29,26 @@ impl Client {
             .timeout(std::time::Duration::from_secs(45))
             .build()
             .unwrap();
-        Self { base, token, http }
+        let client = Self { endpoint: Default::default(), sources: None, http };
+        if base != "offline://crate" {
+            client.connect(base, token);
+        }
+        client
+    }
+
+    pub(crate) fn connect(&self, base: String, token: String) {
+        assert!(self.endpoint.set((base, token)).is_ok(), "Plex endpoint already selected");
+    }
+
+    pub(crate) fn endpoint(&self) -> Option<&(String, String)> {
+        self.endpoint.get()
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.http.request(method, format!("{}{path}", self.base)).header("X-Plex-Token", &self.token)
+        match self.endpoint() {
+            Some((base, token)) => self.http.request(method, format!("{base}{path}")).header("X-Plex-Token", token),
+            None => self.http.request(method, "offline://crate"),
+        }
     }
 
     pub(super) fn json_request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -81,6 +97,7 @@ impl Client {
     /// The server shows it as a session, and records a play (and any Last.fm
     /// scrobble) when a track stops past ~90%.
     pub async fn timeline(&self, rating_key: &str, state: &str, time_ms: u64, duration_ms: u64) -> anyhow::Result<()> {
+        if crate::providers::external(rating_key) { return self.library()?.timeline(rating_key,state,time_ms,duration_ms).await; }
         let path = format!(
             "/:/timeline?ratingKey={rating_key}&key=%2Flibrary%2Fmetadata%2F{rating_key}&state={state}&time={time_ms}&duration={duration_ms}"
         );
@@ -91,6 +108,7 @@ impl Client {
 
     /// Set your rating (0–10) on a track or album, or clear it with None.
     pub async fn rate(&self, rating_key: &str, rating: Option<u8>) -> anyhow::Result<()> {
+        if crate::providers::external(rating_key) { return self.library()?.rate(rating_key,rating).await; }
         let r = rating.map(|r| r.min(10) as i32).unwrap_or(-1);
         let path = format!("/:/rate?key={rating_key}&identifier=com.plexapp.plugins.library&rating={r}");
         let res = self.write_req(reqwest::Method::PUT, &path).send().await?;
@@ -106,12 +124,17 @@ impl Client {
         dest: &std::path::Path,
         progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
         use std::sync::atomic::Ordering;
+        let mut digest = Sha256::new();
         use tokio::io::AsyncWriteExt;
-        let send = self
-            .request(Method::GET, part_key)
-            .header("X-Plex-Client-Identifier", client_id())
+        let request = if crate::providers::external(part_key) {
+            self.library()?.download(part_key)?
+        } else {
+            self.request(Method::GET, part_key).header("X-Plex-Client-Identifier", client_id())
+        };
+        let send = request
             // A whole album file over a slow link: no overall limit (the
             // answer and each chunk are watched below).
             .timeout(std::time::Duration::from_secs(24 * 3600))
@@ -148,6 +171,7 @@ impl Client {
                 };
                 idle = 0;
                 f.write_all(&chunk).await?;
+                digest.update(&chunk);
                 n += chunk.len() as u64;
                 progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             }
@@ -165,7 +189,7 @@ impl Client {
         match r {
             Ok(()) => {
                 tokio::fs::rename(&tmp, dest).await?;
-                Ok(n)
+                Ok((n, format!("{:x}", digest.finalize())))
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -180,6 +204,7 @@ impl Client {
     }
 
     pub async fn art(&self, thumb: &str) -> anyhow::Result<Vec<u8>> {
+        if crate::providers::external(thumb) { return self.library()?.art(thumb).await; }
         // Server-side resize to the size we draw at (2x for HiDPI).
         let url = format!("/photo/:/transcode?width=368&height=368&minSize=1&upscale=1&url={}", urlencode(thumb));
         Ok(self.get(&url).await?.bytes().await?.to_vec())
@@ -198,6 +223,9 @@ pub(super) fn urlencode(s: &str) -> String {
 /// A per-install client id, so two machines running Crate are two clients
 /// to the server (their sessions and plays don't collide). Kept in cache_dir().
 pub fn client_id() -> &'static str {
+    if cfg!(test) {
+        return "crate-test";
+    }
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         let path = cache_dir().join("client-id");
@@ -218,6 +246,37 @@ pub fn client_id() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_hashes_published_bytes_and_preserves_them_on_short_retry() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new("offline://crate".into(), String::new());
+        let worker = client.clone();
+        client.connect(format!("http://{}", listener.local_addr().unwrap()), "fixture".into());
+        let server = std::thread::spawn(move || {
+            for body in ["abc", "xy"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(String::from_utf8(request).unwrap().to_lowercase().contains("x-plex-token: fixture"));
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\n{body}").unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("track");
+        let fetch = || worker.download("/part", &dest, Default::default(), Default::default());
+        let (bytes, hash) = fetch().await.unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(fetch().await.is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"abc");
+        server.join().unwrap();
+    }
 
     #[test]
     fn first_page_preserves_server_prefix_and_uses_header_auth() {

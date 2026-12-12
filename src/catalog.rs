@@ -30,7 +30,7 @@ pub(crate) struct Catalog {
     artist_cache: Vec<(String, String, usize)>,
     artist_cache_dirty: bool,
     library_tx: mpsc::UnboundedSender<()>,
-    library_fetching: bool,
+    pub(crate) library_fetching: bool,
     refresh_after: Option<Instant>,
     pending_album: Option<PendingAlbum>,
 }
@@ -173,7 +173,42 @@ impl Crate {
                     // details that older offline indexes lack (once).
                     let launch = from == "plex" && std::mem::replace(&mut first_plex, false);
                     if from == "plex" {
-                        this.catalog.received(Instant::now(), res.is_ok());
+                        let healthy = this.plex.sources.as_ref().is_none_or(|lib| lib.status.read().unwrap().is_empty());
+                        this.catalog.received(Instant::now(), res.is_ok() && healthy);
+                        if let Some(lib) = &this.plex.sources {
+                            let index = lib.index();
+                            let errors = lib.status.read().unwrap().clone();
+                            if let Some(e) = errors.first() {
+                                this.say(format!("Source refresh failed · {e}"));
+                            }
+                            if this.refresh.loading { this.refresh.reload_sources = true; } else { this.load_home(cx); }
+                            this.ratings.retain(|k, _| !crate::providers::jelly(k) || this.pending_ratings.contains_key(k));
+                            this.fetched_ratings.retain(|k, _| !crate::providers::jelly(k));
+                            this.track_detail.retain(|k, _| !crate::providers::jelly(k));
+                            this.album_detail.retain(|k, _| !crate::providers::jelly(k));
+                            if let View::Album { ix, .. } = this.view
+                                && let Some(album) = this.catalog.albums.get(ix)
+                                && crate::providers::jelly(&album.rating_key)
+                            {
+                                this.request_album_detail(album.rating_key.clone(), cx);
+                            }
+                            if let Some(now) = &this.playback.now
+                                && let Some(track) = now.tracks.get(now.idx)
+                                && crate::providers::jelly(&track.rating_key)
+                            {
+                                let (key, album) = (track.rating_key.clone(), track.album_key.clone());
+                                this.request_track_detail(key, cx);
+                                this.request_album_detail(album, cx);
+                            }
+                            let kept: Vec<_> = this.offline.index.albums.iter().map(|a| a.key.clone()).collect();
+                            for key in kept.into_iter().filter(|k| crate::providers::jelly(k)) {
+                                if let Ok(tracks) = index.tracks(&key) {
+                                    this.refresh_kept_details(&key, &tracks, cx);
+                                }
+                            }
+                            this.pump_offline(cx);
+                            this.sync_upcoming();
+                        }
                     }
                     if from == "plex" && res.is_ok() && needs_backfill {
                         needs_backfill = false;
@@ -211,7 +246,7 @@ impl Crate {
                                 this.request_appears_art(&key);
                             }
                             // Also invalidate pending orders based on the previous snapshot.
-                            if this.lib_sort != library::LibSort::Added || !this.lib_filters.is_empty() {
+                            if this.plex.sources.is_some() || this.lib_sort != library::LibSort::Added || !this.lib_filters.is_empty() {
                                 this.refresh_library_order(cx);
                             }
                             if from == "plex" {
@@ -311,8 +346,8 @@ impl Crate {
                                 this.say(format!("Couldn't load {}: {e:#}", p.title));
                             }
                             // A failed background reload leaves the loaded list in place.
-                            if launch && this.plex.1.is_empty() {
-                                this.say("Couldn't verify Plex. Playing offline until you restart Crate.");
+                            if launch && this.plex.endpoint().is_none() {
+                                this.say("Couldn't verify Plex. Playing offline while Crate retries.");
                             } else if launch {
                                 this.status = format!("Plex error: {e:#}").into();
                             } else {
@@ -473,7 +508,7 @@ impl Crate {
     }
 
     pub(crate) fn refresh_stale_catalog(&mut self) {
-        if !self.plex.1.is_empty() {
+        if self.plex.endpoint().is_some() || self.plex.sources.is_some() {
             self.catalog.request_reload(Instant::now(), false);
         }
     }
@@ -529,6 +564,7 @@ mod tests {
         let mut view = View::Library;
         for name in ["Original", "Corrected"] {
             let album = Album {
+                added_at: 0,
                 artist_key: "42".into(),
                 rating_key: "9".into(),
                 artist: name.into(),
@@ -547,6 +583,7 @@ mod tests {
         let mut history = crate::navigation::History::default();
         let mut view = View::Library;
         let album = |key: &str, title: &str| Album {
+            added_at: 0,
             rating_key: key.into(), title: title.into(), artist: "The band".into(),
             artist_key: "42".into(), year: String::new(), thumb: String::new(),
         };
