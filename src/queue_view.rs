@@ -3,7 +3,7 @@
 //! plus "stop after this track / album" and Save as playlist. Tracks the
 //! engine has already started loading can't be moved or removed.
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, FontWeight, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{Crate, PAD_X, View, fmt_ms, icons, shell::MONO, theme::Theme};
 
@@ -176,10 +176,7 @@ impl Crate {
                             .into_any_element(),
                         (Entry::Track(i), Some(tr)) => {
                             this.request_thumb(&tr.thumb);
-                            let art = match this.art.get(&tr.thumb).cloned() {
-                                Some(im) => img(im).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                                None => gpui::img(this.mark(crate::art::placeholder_for(&tr.thumb))).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                            };
+                            let art = this.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
                             let playing = i == idx;
                             let played = i < idx;
                             let editable = i >= first && i > idx;

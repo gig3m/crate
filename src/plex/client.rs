@@ -120,6 +120,7 @@ impl Client {
             .await
             .map_err(|_| anyhow::anyhow!("server didn't answer"))??
             .error_for_status()?;
+        anyhow::ensure!(res.status() == reqwest::StatusCode::OK, "unexpected audio response: {}", res.status());
         if let Some(dir) = dest.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -150,11 +151,13 @@ impl Client {
                 n += chunk.len() as u64;
                 progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             }
+            anyhow::ensure!(n > 0, "empty audio response");
             if let Some(len) = expected {
                 anyhow::ensure!(n == len, "short download ({n} of {len} bytes)");
             }
             f.flush().await?;
             f.sync_all().await?;
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
             Ok(())
         }
         .await;

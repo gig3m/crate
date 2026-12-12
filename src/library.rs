@@ -1,13 +1,13 @@
 //! Albums page from the design canvas (Library.dc.html): sort, filter chips,
 //! a virtualized grid sized to seven columns, and an A–Z jump rail.
 
-use gpui::{Context, FontWeight, ObjectFit, Window, div, img, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, Window, div, prelude::*, px, rgb};
 use gpui_component::{
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
 
-use crate::{Crate, PAD_X, icons, plex::{Album, ArtRequest}, shell::MONO, theme::Theme};
+use crate::{Crate, PAD_X, icons, plex::Album, shell::MONO, theme::Theme};
 
 pub(crate) const GRID_GAP_X: f32 = 18.0;
 pub(crate) const GRID_GAP_Y: f32 = 22.0;
@@ -366,14 +366,8 @@ impl Crate {
             }
             let ix = self.cell_album(cell);
             let Some(a) = self.album(ix).cloned() else { break };
-            let art = self.art.get(&a.thumb).cloned();
-            if art.is_none() && !a.thumb.is_empty() && self.requested.insert(a.thumb.clone()) {
-                let _ = self.art_tx.send(ArtRequest { thumb: a.thumb.clone() });
-            }
-            let cover = match art {
-                Some(image) => img(image).size(px(w)).rounded(px(8.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                None => gpui::img(self.mark(crate::art::placeholder_for(&a.thumb))).size(px(w)).rounded(px(8.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-            };
+            self.request_thumb(&a.thumb);
+            let cover = self.cover_image(&a.thumb, "", w, 8.0).into_any_element();
             cards.push(
                 div()
                     .id(cell)

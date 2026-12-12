@@ -449,6 +449,7 @@ impl Crate {
                 if want_pause {
                     self.playback.pending_start = None;
                 }
+                let duration = now.tracks[idx].duration_ms;
                 now.paused = want_pause;
                 if want_pause {
                     self.save_resume();
@@ -456,9 +457,10 @@ impl Crate {
                 if let Some(e) = &self.playback.engine {
                     e.set_active(!want_pause);
                 } else if !want_pause {
-                    // No engine (a queue still waiting on loudness, or paused while
-                    // waiting): play starts it here.
-                    self.play_from(idx, elapsed, cx);
+                    // Output loss during the final drain can leave the clock
+                    // at EOF. Reopening there fails on some formats.
+                    let to = seek_position(elapsed, duration);
+                    self.play_from(idx, to, cx);
                     return;
                 }
                 let _ = self.mpris.send(MprisUpdate::Status { playing: !want_pause, stopped: false });
@@ -495,7 +497,7 @@ impl Crate {
                 // Clamped like relative seeks: a seek to the very end (a drag
                 // released at the right edge, MPRIS) is a fatal seek error.
                 let len = now.tracks[idx].duration_ms;
-                let to = if len > 0 { ms.min(len.saturating_sub(1000)) } else { ms };
+                let to = seek_position(ms, len);
                 self.playback.start_paused = now.paused && !now.finished;
                 self.play_from(idx, to, cx);
             }
@@ -559,13 +561,21 @@ impl Crate {
                     eprintln!("[crate] rate change {from} -> {to}: {silent_ms:.1} ms");
                 }
                 AudioEvent::Finished => now.finished = true,
+                AudioEvent::OutputError(e) => {
+                    // A paused queue without an engine resumes at the played clock
+                    // on Play, including when the last track was interrupted.
+                    self.status = format!("Audio output lost: {e}. Press Play to retry.").into();
+                    now.paused = true;
+                    now.finished = false;
+                    failed = true;
+                }
                 AudioEvent::Error(e) => {
                     eprintln!("[crate] audio: {e}");
                     self.status = format!("Audio error: {e}").into();
                     now.finished = true;
                     now.stopped = true;
                     // Only a start that never got going; a mid-track failure
-                    // (PipeWire, say) leaves the track to be played again.
+                    // leaves the track to be played again.
                     if now.elapsed_ms <= now.start_ms + 500 {
                         now.failed_at = Some(now.idx);
                     }
@@ -732,7 +742,11 @@ impl Crate {
             let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: true });
         }
         cx.notify();
-        let keep = !now.finished;
+        let keep = !failed && !now.finished;
+        if failed && !now.finished {
+            let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: false });
+            self.save_resume();
+        }
         self.report();
         if failed {
             // Stop the pipeline; Drop stops both engine threads.
@@ -740,6 +754,10 @@ impl Crate {
         }
         keep
     }
+}
+
+fn seek_position(ms: u64, len: u64) -> u64 {
+    if len > 0 { ms.min(len.saturating_sub(1000)) } else { ms }
 }
 
 fn cancels_play(command: Transport, playing: bool) -> bool {
@@ -786,6 +804,15 @@ mod transcode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_avoids_eof_and_preserves_unknown_lengths() {
+        assert_eq!(seek_position(60000, 60000), 59000);
+        assert_eq!(seek_position(60001, 60000), 59000);
+        assert_eq!(seek_position(500, 500), 0);
+        assert_eq!(seek_position(25000, 60000), 25000);
+        assert_eq!(seek_position(25000, 0), 25000);
+    }
 
     #[test]
     fn pause_and_stop_cancel_deferred_starts_even_without_a_queue() {

@@ -1,6 +1,6 @@
 //! Ctrl K command palette from the design canvas (Search.dc.html).
 
-use gpui::{Context, FontWeight, KeyDownEvent, ObjectFit, Window, div, img, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, rgb};
 use gpui_component::input::Input;
 
 use crate::{Crate, icons, plex::{Playlist, SearchHit}, shell::MONO, theme::Theme};
@@ -433,10 +433,7 @@ impl Crate {
                     .justify_center()
                     .child(icons::icon(ic, 17.0, color))
                     .into_any_element(),
-                None => match self.art.get(&thumb).cloned() {
-                    Some(im) => img(im).size(px(size)).flex_none().rounded(px(round.min(size / 2.0))).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => gpui::img(self.mark(crate::art::placeholder_for(&thumb))).size(px(size)).flex_none().rounded(px(round.min(size / 2.0))).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-                },
+                None => self.cover_or_mark(&thumb, "", size, round.min(size / 2.0)),
             };
             body = body.child(
                 div()

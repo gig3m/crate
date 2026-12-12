@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, uniform_list};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 
 use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::PlaylistDetail, shell::MONO, theme::{Theme, mix}};
@@ -453,10 +453,7 @@ impl Crate {
         let thumb = detail.map(|d| d.thumb.clone()).or(listed.as_ref().map(|p| p.thumb.clone())).unwrap_or_default();
         let smart = detail.map(|d| d.smart).or(listed.as_ref().map(|p| p.smart)).unwrap_or(false);
         let field = mix(t.surface, t.discovery, 0.12);
-        let cover = match self.art.get(&thumb).cloned() {
-            Some(i) => img(i).size(px(200.0)).rounded(px(8.0)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => gpui::img(self.mark(crate::art::placeholder_for(&thumb))).size(px(200.0)).rounded(px(8.0)).object_fit(ObjectFit::Cover).into_any_element(),
-        };
+        let cover = self.cover_image(&thumb, "", 200.0, 8.0).into_any_element();
         let facts = match detail {
             Some(d) => {
                 let n = d.count.max(d.tracks.len() as u64);
@@ -664,10 +661,7 @@ impl Crate {
                 rows.into_iter()
                     .map(|(i, tr, item_id)| {
                         this.request_thumb(&tr.thumb);
-                        let art = match this.art.get(&tr.thumb).cloned() {
-                            Some(im) => img(im).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                            None => gpui::img(this.mark(crate::art::placeholder_for(&tr.thumb))).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                        };
+                        let art = this.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
                         let playing = playing_item.is_some() && playing_item == Some(item_id);
                         let (k, name) = (key.clone(), tr.title.clone());
                         let num = div()

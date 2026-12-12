@@ -1,7 +1,7 @@
 //! Compact layout from the design canvas (Tile.dc.html): what Crate shows in
 //! a narrow tiled window. Playing tab plus a four-item bottom nav.
 
-use gpui::{Context, FontWeight, Hsla, ObjectFit, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
 use crate::{Crate, View, fmt_ms, icons, mpris::Transport, shell::MONO, theme::{Theme, mix}};
 
@@ -19,10 +19,7 @@ impl Crate {
         let paused = n.paused || n.finished;
         let side = (self.ui.content_w + 2.0 * crate::PAD_X - 80.0).clamp(160.0, 420.0);
 
-        let cover = match self.art.get(&tr.thumb).cloned() {
-            Some(i) => img(i).size(px(side)).rounded(px(10.0)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => gpui::img(self.mark(crate::art::placeholder_for(&tr.thumb))).size(px(side)).rounded(px(10.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-        };
+        let cover = self.cover_image(&tr.thumb, "", side, 10.0).into_any_element();
         let len = tr.duration_ms;
         let frac = if len > 0 { (n.elapsed_ms as f32 / len as f32).min(1.0) } else { 0.0 };
         let levels = detail.as_ref().map(|d| d.levels.clone()).filter(|l| !l.is_empty());
@@ -55,10 +52,7 @@ impl Crate {
             .skip(n.idx + 1)
             .take(6)
             .map(|(i, q)| {
-                let art = match self.art.get(&q.thumb).cloned() {
-                    Some(im) => img(im).size(px(36.0)).flex_none().rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => gpui::img(self.mark(crate::art::placeholder_for(&q.thumb))).size(px(36.0)).flex_none().rounded(px(4.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-                };
+                let art = self.cover_or_mark(&q.thumb, "", 36.0, 4.0);
                 div()
                     .id(("tq", i))
                     .p(px(6.0))

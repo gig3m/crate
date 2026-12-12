@@ -54,7 +54,7 @@ impl Source {
     pub fn starting_at(&self, ms: u64) -> Option<Source> {
         let Source::Http { url, token, cache, prepare: Some(prepare), len_ms, .. } = self else { return None };
         let secs = ms / 1000;
-        if secs == 0 || cache.exists() || !url.contains("&offset=0&") {
+        if secs == 0 || has_audio(cache) || !url.contains("&offset=0&") {
             return None;
         }
         let at = format!("&offset={secs}&");
@@ -102,7 +102,7 @@ impl Source {
     /// between.
     pub fn prefetch(&self, register: impl FnOnce(&Arc<AtomicBool>)) -> Option<Arc<AtomicBool>> {
         let Source::Http { cache, .. } = self else { return None };
-        if cache.exists() {
+        if has_audio(cache) {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -348,24 +348,32 @@ impl Drop for Prefetches {
     }
 }
 
+/// Empty downloads from older versions are cache misses, including offline copies.
+pub fn has_audio(path: &std::path::Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 /// Open a cached track (None when there isn't one) and mark it just played
 /// through the same descriptor, so the cache's pruning (oldest modified
 /// first) keeps what's in use. Read-only when it can't be written (then
 /// it isn't marked, and ages from its download).
 fn open_cached(path: &std::path::Path) -> std::io::Result<Option<File>> {
     use std::io::ErrorKind::NotFound;
-    match File::options().read(true).write(true).open(path) {
-        Ok(f) => {
-            let _ = f.set_modified(std::time::SystemTime::now());
-            Ok(Some(f))
-        }
-        Err(e) if e.kind() == NotFound => Ok(None),
+    let f = match File::options().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == NotFound => return Ok(None),
         Err(_) => match File::open(path) {
-            Ok(f) => Ok(Some(f)),
-            Err(e) if e.kind() == NotFound => Ok(None),
-            Err(e) => Err(e),
+            Ok(f) => f,
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            Err(e) => return Err(e),
         },
+    };
+    let metadata = f.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(None);
     }
+    let _ = f.set_modified(std::time::SystemTime::now());
+    Ok(Some(f))
 }
 
 impl Progressive {
@@ -375,6 +383,8 @@ impl Progressive {
         // Request first, so a 404 or auth failure surfaces as itself.
         let http = plex_client();
         let mut resp = http.get(url).header("X-Plex-Token", token).header("X-Plex-Client-Identifier", client).send()?.error_for_status()?;
+        anyhow::ensure!(resp.status() == reqwest::StatusCode::OK, "unexpected audio response: {}", resp.status());
+        anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
         let (url, token, client) = (url.to_string(), token.to_string(), client.to_string());
         // What a resume must still be: the same file (If-Range answers the
         // whole thing, not 206, if it changed). No validator, no resume.
@@ -402,6 +412,7 @@ impl Progressive {
             first_byte_ms: AtomicU64::new(0),
         });
         let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let (cache, st2, cancel2) = (cache.to_path_buf(), st.clone(), cancel.clone());
         std::thread::Builder::new().name("download".into()).spawn(move || {
             let res = (|| -> anyhow::Result<()> {
@@ -412,7 +423,7 @@ impl Progressive {
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut resumes = 0u32;
                 loop {
-                    if cancel2.load(Ordering::Acquire) {
+                    if cancel2.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                         anyhow::bail!("cancelled");
                     }
                     let n = match resp.read(&mut buf) {
@@ -426,7 +437,7 @@ impl Progressive {
                             while resumed.is_none() && resumes < 5 && total > 0 && got < total && let Some((vname, validator)) = validator.as_ref() {
                                 std::thread::sleep(Duration::from_millis(500 << resumes));
                                 resumes += 1;
-                                if cancel2.load(Ordering::Acquire) {
+                                if cancel2.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                                     anyhow::bail!("cancelled");
                                 }
                                 let r = http
@@ -482,13 +493,14 @@ impl Progressive {
                 // An abandoned attempt can also end in a clean EOF (stopping a
                 // transcode closes the stream), and with no Content-Length
                 // that would look complete: never publish it.
-                if cancel2.load(Ordering::Acquire) {
+                if cancel2.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                     anyhow::bail!("cancelled");
                 }
                 let total = st2.total.load(Ordering::Acquire);
                 let got = st2.written.load(Ordering::Acquire);
                 anyhow::ensure!(total == 0 || got == total, "short download: {got} of {total} bytes");
-                if cache.exists() {
+                anyhow::ensure!(got > 0, "empty audio response");
+                if has_audio(&cache) {
                     // Another attempt already published this track.
                     let _ = std::fs::remove_file(&part);
                 } else {
@@ -515,7 +527,16 @@ impl Progressive {
 
 impl Read for Progressive {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("stopped"));
+            }
+            // Acquire completion before reading the byte count. Otherwise the final
+            // write can land between the two loads and look like premature EOF.
+            let done = self.st.done.load(Ordering::Acquire);
             let written = self.st.written.load(Ordering::Acquire);
             if self.pos < written {
                 let n = (written - self.pos).min(buf.len() as u64) as usize;
@@ -523,10 +544,7 @@ impl Read for Progressive {
                 self.pos += got as u64;
                 return Ok(got);
             }
-            if self.stop.load(Ordering::Acquire) {
-                return Err(std::io::Error::other("stopped"));
-            }
-            if self.st.done.load(Ordering::Acquire) {
+            if done {
                 if let Some(e) = self.st.error.lock().unwrap().clone() {
                     return Err(std::io::Error::other(e));
                 }
@@ -541,20 +559,12 @@ impl Seek for Progressive {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let total = self.st.total.load(Ordering::Acquire);
         let new = match to {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
-            SeekFrom::End(d) => {
-                if total == 0 {
-                    return Err(std::io::Error::other("length unknown"));
-                }
-                total as i64 + d
-            }
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(_) if total == 0 => return Err(std::io::Error::other("length unknown")),
+            SeekFrom::End(d) => total.checked_add_signed(d),
         };
-        if new < 0 {
-            return Err(std::io::Error::other("seek before start"));
-        }
-        // Seeking past the downloaded part just waits in read() for the bytes.
-        self.pos = new as u64;
+        self.pos = new.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid seek offset"))?;
         Ok(self.pos)
     }
 }
@@ -570,3 +580,6 @@ impl MediaSource for Progressive {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -3,7 +3,7 @@
 //! as playlist / New batch, and the track list. Radio-backed mixes keep
 //! going after the batch (the queue refills from the same station).
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
 use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::{Theme, mix}};
 
@@ -420,10 +420,7 @@ impl Crate {
             });
 
         let rows = tracks.iter().enumerate().map(|(i, tr)| {
-            let art = match self.art.get(&tr.thumb).cloned() {
-                Some(im) => img(im).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                None => gpui::img(self.mark(crate::art::placeholder_for(&tr.thumb))).size(px(36.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-            };
+            let art = self.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
             let playing = playing_here == Some(i);
             let played = playing_here.is_some_and(|c| i < c);
             let id = id4.clone();

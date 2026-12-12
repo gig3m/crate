@@ -1,0 +1,142 @@
+//! Real decoder, memory-only sink. No PipeWire context, server or output device.
+use super::*;
+
+fn wav(dir: &std::path::Path, value: i16) -> Item {
+    let path = dir.join(format!("{value}.wav"));
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend(19236u32.to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    for n in [16u32, 0x00020001, 48000, 192000, 0x00100004] {
+        bytes.extend(n.to_le_bytes());
+    }
+    bytes.extend(b"data");
+    bytes.extend(19200u32.to_le_bytes());
+    bytes.extend(value.to_le_bytes().repeat(9600));
+    std::fs::write(&path, bytes).unwrap();
+    Source::File(path).into()
+}
+
+fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
+    pw::init();
+    let dir = tempfile::tempdir().unwrap();
+    let first = wav(dir.path(), 8192);
+    let next = wav(dir.path(), -8192);
+    let queue = Arc::new(Mutex::new(Queue { items: [first].into(), started: 0, closed: false }));
+    let stats = Arc::new(Stats::default());
+    let (ev, events) = mpsc::channel();
+    let (cmd, rx) = pw::channel::channel();
+    let engine = Engine { stats: stats.clone(), events, cmd: cmd.clone(), queue: queue.clone() };
+    let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+    let (tx, pending) = mpsc::channel();
+    let errors = ev.clone();
+    let mut next = Some(next);
+    let _listener = rx.attach(mainloop.loop_(), move |command| {
+        if let Cmd::Configure { ack, .. } = command {
+            let _ = tx.send(ack);
+        }
+    });
+    let (prod, mut cons) = rtrb::RingBuffer::new(4096);
+    let worker = std::thread::spawn(move || decoder_thread(queue, offset, prod, cmd, stats, ev));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pcm = vec![];
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "decoder stalled");
+        mainloop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::from_millis(2)));
+        if let Ok(ack) = pending.try_recv() {
+            if fail_output {
+                output_failed(&engine.stats, &errors, "disconnected".into());
+                output_failed(&engine.stats, &errors, "duplicate".into());
+                continue;
+            }
+            // Decoder has claimed the first item and is waiting for this ack.
+            assert_eq!(engine.started(), 1);
+            for _ in 0..50 {
+                assert!(engine.append(vec![Source::File("discarded".into()).into()]));
+                assert!(engine.replace_upcoming(1, vec![]));
+            }
+            assert!(engine.append(vec![next.take().unwrap()]));
+            assert!(!engine.replace_upcoming(0, vec![]));
+            ack.send(()).unwrap();
+        }
+        while let Ok(sample) = cons.pop() {
+            pcm.push(sample);
+        }
+    }
+    worker.join().unwrap().unwrap();
+    if fail_output {
+        assert!(engine.stats.stop.load(Ordering::Acquire));
+    } else {
+        assert!(engine.is_closed());
+        assert!(!engine.append(vec![]));
+        assert!(!engine.replace_upcoming(2, vec![]));
+    }
+    (pcm, engine.events.try_iter().collect())
+}
+
+#[test]
+fn queue_edits_preserve_gapless_boundary() {
+    let (pcm, events) = decode(false, 0);
+    let boundaries: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TrackStarted { index, at_frame, at_us, .. } => Some((*index, *at_frame, *at_us)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(boundaries, [(0, 0, 0), (1, 4800, 100000)]);
+    assert_eq!(pcm.len(), 19200);
+    assert!(pcm[..9600].iter().all(|&s| s == 0.25));
+    assert!(pcm[9600..].iter().all(|&s| s == -0.25));
+}
+
+#[test]
+fn output_loss_cancels_decoder_once_and_retry_can_seek() {
+    let (pcm, events) = decode(true, 50);
+    assert!(pcm.is_empty());
+    assert!(matches!(events.as_slice(), [Event::OutputError(_)]));
+    let (pcm, _) = decode(false, 50);
+    assert_eq!(pcm.len(), 14400);
+    assert!(pcm[..4800].iter().all(|&s| s == 0.25));
+    assert!(pcm[4800..].iter().all(|&s| s == -0.25));
+}
+
+#[test]
+fn rapid_skips_cancel_pending_output_without_reporting_a_failure() {
+    pw::init();
+    let dir = tempfile::tempdir().unwrap();
+    for offset in 0..12 {
+        let queue = Arc::new(Mutex::new(Queue { items: [wav(dir.path(), 8192)].into(), started: 0, closed: false }));
+        let stats = Arc::new(Stats::default());
+        let (ev, events) = mpsc::channel();
+        let (cmd, rx) = pw::channel::channel();
+        let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+        let (tx, pending) = mpsc::channel();
+        let _listener = rx.attach(mainloop.loop_(), move |command| {
+            if let Cmd::Configure { ack, .. } = command {
+                let _ = tx.send(ack);
+            }
+        });
+        let engine = Engine { stats: stats.clone(), events, cmd: cmd.clone(), queue: queue.clone() };
+        let (prod, _cons) = rtrb::RingBuffer::new(4096);
+        let errors = ev.clone();
+        let worker = std::thread::spawn(move || decoder_thread(queue, offset, prod, cmd, stats, ev));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Hold the ack until the worker exits. The queue count alone can
+        // change before the decoder has even opened the source.
+        let _ack = loop {
+            assert!(Instant::now() < deadline);
+            mainloop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::from_millis(2)));
+            if let Ok(ack) = pending.try_recv() {
+                break ack;
+            }
+        };
+        engine.stop();
+        output_failed(&engine.stats, &errors, "late disconnect".into());
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        worker.join().unwrap().unwrap();
+        assert!(engine.events.try_recv().is_err());
+    }
+}

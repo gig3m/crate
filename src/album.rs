@@ -1,6 +1,6 @@
 //! Album page from the design canvas (Album.dc.html).
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
 use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::{Theme, mix}};
 
@@ -197,10 +197,7 @@ impl Crate {
                 .text_size(px(11.0))
                 .child(s)
         };
-        let cover = match self.art.get(&album.thumb).cloned() {
-            Some(i) => img(i).size(px(232.0)).rounded(px(8.0)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => gpui::img(self.mark(crate::art::placeholder_for(&album.thumb))).size(px(232.0)).rounded(px(8.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-        };
+        let cover = self.cover_image(&album.thumb, "", 232.0, 8.0).into_any_element();
         let (ak, an) = (album.artist_key.clone(), album.artist.clone());
         let header = div()
             .pt(px(28.0))

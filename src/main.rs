@@ -8,6 +8,7 @@
 //!   CRATE_ITEMS   (defaults to the library size, cycles albums to fill)
 //!   CRATE_BENCH   (set: auto-scroll, print frame stats, quit)
 
+mod covers;
 mod diagnostics;
 mod services;
 mod startup;
@@ -143,7 +144,7 @@ struct Crate {
     playlist_edge_ticking: bool,
     /// A playlist's Delete clicked once (key, when): a second click deletes.
     playlist_delete_armed: Option<(String, Instant)>,
-    art: HashMap<String, Arc<Image>>,
+    art: covers::Covers,
     requested: HashSet<String>,
     art_tx: mpsc::UnboundedSender<ArtRequest>,
     scroll: UniformListScrollHandle,
@@ -412,7 +413,7 @@ impl Crate {
                 }
                 h
             },
-            art: HashMap::new(),
+            art: covers::Covers::default(),
             requested: HashSet::new(),
             art_tx,
             scroll: UniformListScrollHandle::new(),
@@ -593,9 +594,23 @@ impl Crate {
 
     /// Cover art, or the item's stable generated placeholder while it loads.
     pub(crate) fn cover_or_mark(&self, thumb: &str, key: &str, size: f32, round: f32) -> gpui::AnyElement {
+        self.cover_image(thumb, key, size, round).flex_none().into_any_element()
+    }
+
+    fn cover_image(&self, thumb: &str, key: &str, size: f32, round: f32) -> gpui::Img {
         use gpui::ObjectFit;
-        let image = self.art.get(thumb).cloned().unwrap_or_else(|| self.mark(art::placeholder_for(if key.is_empty() { thumb } else { key })));
-        gpui::img(image).size(px(size)).flex_none().rounded(px(round)).object_fit(ObjectFit::Cover).into_any_element()
+        let mark = self.mark(art::placeholder_for(if key.is_empty() { thumb } else { key }));
+        let image = match self.art.get(thumb).cloned() {
+            None => gpui::img(mark),
+            // The compressed cover may be present while GPUI is decoding it again.
+            // Subscribe to its completion and draw the same mark as during download.
+            Some(cover) => gpui::img(move |window: &mut Window, cx: &mut App| {
+                cover.clone().use_render_image(window, cx)
+                    .or_else(|| mark.clone().use_render_image(window, cx))
+                    .map(Ok)
+            }),
+        };
+        image.size(px(size)).rounded(px(round)).object_fit(ObjectFit::Cover)
     }
 
     pub(crate) fn set_theme_mode(&mut self, mode: theme::Mode, cx: &mut Context<Self>) {
@@ -730,6 +745,7 @@ impl Render for Crate {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| startup_mark("first frame"));
         let t0 = Instant::now();
+        self.art.begin_frame(window, cx);
         // The live bars this frame shows register again as they're built.
         self.viz.borrow_mut().clear_live_bars();
         let t = self.theme.clone();

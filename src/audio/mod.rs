@@ -250,6 +250,8 @@ pub enum Event {
     FirstAudio { ms_since_play: f64 },
     Finished,
     Error(String),
+    /// Output disappeared. Retry this position when playback resumes.
+    OutputError(String),
 }
 
 enum Cmd {
@@ -285,6 +287,22 @@ pub struct Engine {
     queue: Arc<Mutex<Queue>>,
 }
 
+fn cancel_pipeline(stats: &Stats) -> bool {
+    if stats.stop.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    for flag in stats.prefetches.lock().unwrap().iter() {
+        flag.store(true, Ordering::Release);
+    }
+    true
+}
+
+fn output_failed(stats: &Stats, events: &mpsc::Sender<Event>, message: String) {
+    if cancel_pipeline(stats) {
+        let _ = events.send(Event::OutputError(message));
+    }
+}
+
 impl Engine {
     /// Pause (false) or resume (true) without losing position.
     pub fn set_active(&self, active: bool) {
@@ -292,12 +310,7 @@ impl Engine {
     }
 
     pub fn stop(&self) {
-        self.stats.stop.store(true, Ordering::Release);
-        // Prefetches end now, not when the decoder thread gets round to
-        // exiting (it may be waiting on the network).
-        for f in self.stats.prefetches.lock().unwrap().iter() {
-            f.store(true, Ordering::Release);
-        }
+        cancel_pipeline(&self.stats);
         let _ = self.cmd.send(Cmd::Stop);
     }
 
@@ -387,8 +400,8 @@ impl Engine {
             std::thread::Builder::new()
                 .name("pipewire".into())
                 .spawn(move || {
-                    if let Err(e) = pw_thread(cmd_rx, cons, stats, target, ev_tx.clone()) {
-                        let _ = ev_tx.send(Event::Error(format!("pipewire: {e:#}")));
+                    if let Err(e) = pw_thread(cmd_rx, cons, stats.clone(), target, ev_tx.clone()) {
+                        output_failed(&stats, &ev_tx, format!("pipewire: {e:#}"));
                     }
                 })?;
         }
@@ -402,10 +415,9 @@ impl Engine {
                     let res = decoder_thread(queue.clone(), start_ms, prod, cmd_tx, stats.clone(), ev_tx.clone());
                     // Whatever ended the decoder, appends no longer have anyone to play them.
                     queue.lock().unwrap().closed = true;
-                    if let Err(e) = res {
+                    if let Err(e) = res && cancel_pipeline(&stats) {
                         let _ = ev_tx.send(Event::Error(format!("decoder: {e:#}")));
                         // A fatal error ends the pipeline; nothing else would stop PipeWire.
-                        stats.stop.store(true, Ordering::Release);
                         let _ = stop_tx.send(Cmd::Stop);
                     }
                     stats.decoder_done.store(true, Ordering::Release);
@@ -743,12 +755,14 @@ fn decoder_thread(
             // MP4 with an edit list: the raw timeline starts with the priming.
             let priming_s = edit_trims.map(|(d, _)| d as f64 / rate as f64).unwrap_or(0.0);
             let time = Time::try_from_secs_f64((start_ms - preroll_ms) as f64 / 1000.0 + priming_s).unwrap_or_default();
+            // WAV seeks land at a packet boundary without decoder-side trims.
+            let trim_lead = edit_trims.is_some() || fmt.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_WAVE;
             match fmt.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
                 // Some readers land on the packet holding the target: the
                 // frames before it are dropped, so the position is exact.
                 // (Only where nothing else trims: other decoders apply their
                 // own start trims, which this would count twice.)
-                Ok(to) if edit_trims.is_some() && to.actual_ts < to.required_ts => {
+                Ok(to) if trim_lead && to.actual_ts < to.required_ts => {
                     let ticks = (to.required_ts.get() - to.actual_ts.get()) as u64;
                     seek_lead = match track.time_base {
                         Some(tb) => ticks * tb.numer.get() as u64 * rate as u64 / tb.denom.get() as u64,
@@ -1022,7 +1036,11 @@ struct Rt {
     played_rem: u64,
 }
 
-type Live = (pw::stream::StreamBox<'static>, pw::stream::StreamListener<Rt>);
+// Drop the listener first so intentional teardown cannot report output loss.
+struct Live {
+    _listener: pw::stream::StreamListener<Rt>,
+    stream: pw::stream::StreamBox<'static>,
+}
 
 /// PipeWire's realtime module (loaded into every client) copies the
 /// realtime portal's (or rtkit's) CPU cap into this process as
@@ -1138,15 +1156,25 @@ fn pw_thread(
             let ml = mainloop.clone();
             let ev2 = ev.clone();
             let draining = draining.clone();
+            let (errors, quit) = (ev.clone(), mainloop.clone());
             let listener = stream
                 .add_local_listener_with_user_data(Rt { cons: cons.clone(), stats: stats.clone(), eq: eq::Eq::default(), played_rem: 0 })
                 // A volume set before the format is negotiated is dropped, so
                 // (re)apply it once the stream reaches Paused or Streaming.
-                .state_changed(|stream, rt, _old, new| {
-                    if matches!(new, pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming) {
-                        let v = rt.stats.volume();
-                        let _ = stream.set_control(spa_sys::SPA_PROP_channelVolumes, &[v; CHANNELS]);
-                    }
+                .state_changed(move |stream, rt, old, new| {
+                    use pw::stream::StreamState;
+                    let message = match new {
+                        StreamState::Paused | StreamState::Streaming => {
+                            let v = rt.stats.volume();
+                            let _ = stream.set_control(spa_sys::SPA_PROP_channelVolumes, &[v; CHANNELS]);
+                            return;
+                        }
+                        StreamState::Error(e) => format!("stream: {e}"),
+                        StreamState::Unconnected if !matches!(old, StreamState::Unconnected) => "output disconnected".into(),
+                        _ => return,
+                    };
+                    output_failed(&rt.stats, &errors, message);
+                    quit.quit();
                 })
                 .process(|stream, rt| {
                     let t0 = Instant::now();
@@ -1249,7 +1277,7 @@ fn pw_thread(
                 &mut params,
             )?;
             stats.stream_rate.store(rate, Ordering::Release);
-            Ok((stream, listener))
+            Ok(Live { _listener: listener, stream })
         }
     };
 
@@ -1263,7 +1291,7 @@ fn pw_thread(
     let apply = {
         let (live, ready, stats, draining) = (live.clone(), ready.clone(), stats.clone(), draining.clone());
         move || {
-            if let Some((s, _)) = live.borrow().as_ref() {
+            if let Some(Live { stream: s, .. }) = live.borrow().as_ref() {
                 let _ = s.set_active(ready.get() && !stats.paused.load(Ordering::Acquire));
                 if draining.get() {
                     // set_active cancelled the drain; re-arm it. If now paused,
@@ -1282,11 +1310,13 @@ fn pw_thread(
             match build(rate) {
                 Ok(l) => {
                     let v = stats2.volume();
-                    let _ = l.0.set_control(spa_sys::SPA_PROP_channelVolumes, &[v; CHANNELS]);
+                    let _ = l.stream.set_control(spa_sys::SPA_PROP_channelVolumes, &[v; CHANNELS]);
                     *live2.borrow_mut() = Some(l);
                 }
                 Err(e) => {
-                    let _ = ev2.send(Event::Error(format!("stream: {e:#}")));
+                    output_failed(&stats2, &ev2, format!("stream: {e:#}"));
+                    ml_stop.quit();
+                    return;
                 }
             }
             let _ = ack.send(());
@@ -1300,7 +1330,7 @@ fn pw_thread(
             apply();
         }
         Cmd::Volume => {
-            if let Some((s, _)) = live2.borrow().as_ref() {
+            if let Some(Live { stream: s, .. }) = live2.borrow().as_ref() {
                 let v = stats2.volume();
                 let _ = s.set_control(spa_sys::SPA_PROP_channelVolumes, &[v; CHANNELS]);
             }
@@ -1315,7 +1345,7 @@ fn pw_thread(
         }
         Cmd::Drain { last } => {
             stats2.final_drain.store(last, Ordering::Release);
-            let flushed = live2.borrow().as_ref().map(|(s, _)| s.flush(true).is_ok()).unwrap_or(false);
+            let flushed = live2.borrow().as_ref().map(|l| l.stream.flush(true).is_ok()).unwrap_or(false);
             draining2.set(flushed);
             if !flushed {
                 // No stream to drain: complete immediately.
@@ -1469,3 +1499,6 @@ mod stereo_tests {
         assert!(out[0] > 0.3 && out[1] == 0.0);
     }
 }
+
+#[cfg(test)]
+mod tests;

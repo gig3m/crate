@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use crate_audio::audio::source::has_audio;
 use gpui::Context;
 use serde::{Deserialize, Serialize};
 
@@ -162,7 +163,7 @@ impl Offline {
         if !self.kept_parts.contains(part_key) {
             return None;
         }
-        file_for(part_key).filter(|p| p.exists())
+        file_for(part_key).filter(|p| has_audio(p))
     }
 }
 
@@ -363,7 +364,7 @@ impl Crate {
                         orphans.push(std::mem::replace(&mut k.part_key, t.part_key.clone()));
                         k.prev_part = None;
                     } else {
-                        if k.prev_part.is_none() && file_for(&k.part_key).is_some_and(|p| p.exists()) {
+                        if k.prev_part.is_none() && file_for(&k.part_key).is_some_and(|p| has_audio(&p)) {
                             // Keep the old file playable until the new one lands.
                             k.prev_part = Some(k.part_key.clone());
                         } else {
@@ -412,7 +413,7 @@ impl Crate {
         }
         // Back on files that are all kept: complete again.
         if flipped_back && let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == album_key) {
-            a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| file_for(&t.part_key).is_some_and(|p| p.exists()));
+            a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| file_for(&t.part_key).is_some_and(|p| has_audio(&p)));
             if a.complete {
                 a.failed = None;
             }
@@ -486,7 +487,7 @@ impl Crate {
                     break;
                 }
                 let Some(dest) = file_for(&t.part_key) else { continue };
-                if !dest.exists() {
+                if !has_audio(&dest) {
                     let (pk, b, c, d) = (t.part_key.clone(), bytes.clone(), cancel.clone(), dest.clone());
                     let mut rx = crate::plex_call(move |cl| async move { cl.download(&pk, &d, b, c).await });
                     // Refresh the progress display while the file comes in (GPUI
@@ -535,12 +536,12 @@ impl Crate {
                 let failed = failed.filter(|_| !cancelled);
                 let mut done_with: Vec<(String, String)> = Vec::new();
                 if let Some(a) = this.offline.index.albums.iter_mut().find(|a| a.key == key) {
-                    a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| file_for(&t.part_key).is_some_and(|p| p.exists()));
+                    a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| file_for(&t.part_key).is_some_and(|p| has_audio(&p)));
                     // Replaced files are no longer needed once their new
                     // ones are kept.
                     for t in a.tracks.iter_mut() {
                         if let Some(prev) = t.prev_part.clone()
-                            && file_for(&t.part_key).is_some_and(|p| p.exists())
+                            && file_for(&t.part_key).is_some_and(|p| has_audio(&p))
                         {
                             t.prev_part = None;
                             if prev != t.part_key {

@@ -4,7 +4,7 @@
 //! button), the sidebar's + (your playlists), or a pin's right-click menu;
 //! drag pins to reorder them.
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, div, prelude::*, px, rgb};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use serde::{Deserialize, Serialize};
 
@@ -245,9 +245,9 @@ impl Crate {
                     PinKind::Station => "stations",
                 };
                 let round = if p.kind == PinKind::Artist { 14.0 } else { 5.0 };
-                let tile = match self.art.get(&p.thumb).cloned() {
-                    Some(im) => img(im).size(px(28.0)).flex_none().rounded(px(round)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => div()
+                let tile = match self.art.contains_key(&p.thumb) {
+                    true => self.cover_or_mark(&p.thumb, "", 28.0, round),
+                    false => div()
                         .size(px(28.0))
                         .flex_none()
                         .rounded(px(round))

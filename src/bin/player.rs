@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
                 println!("RECONNECT {from} -> {to} Hz: {silent_ms:.1} ms of silence between tracks");
             }
             Ok(Event::FirstAudio { ms_since_play }) => println!("FIRST_AUDIO {ms_since_play:.0} ms after play"),
-            Ok(Event::Error(e)) => {
+            Ok(Event::Error(e) | Event::OutputError(e)) => {
                 eprintln!("ERROR {e}");
                 break;
             }

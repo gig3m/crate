@@ -1,6 +1,6 @@
 //! Artist page from the design canvas (Artist.dc.html).
 
-use gpui::{Context, FontWeight, ObjectFit, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
 use crate::{Crate, PAD_X, icons, plex::{Album, ArtistInfo}, shell::MONO, theme::{Theme, mix}};
 
@@ -55,10 +55,7 @@ impl Crate {
             None => (mix(t.surface, t.accent, 0.12), mix(t.surface, t.discovery, 0.12)),
         };
         let on_field = mix(t.text_strong, c1, 0.12);
-        let photo = match info.and_then(|i| self.art.get(&i.thumb).cloned()) {
-            Some(i) => img(i).size(px(160.0)).rounded(px(80.0)).object_fit(ObjectFit::Cover).into_any_element(),
-            None => gpui::img(self.mark(crate::art::placeholder_for(&name))).size(px(160.0)).rounded(px(80.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-        };
+        let photo = self.cover_image(info.map(|i| i.thumb.as_str()).unwrap_or(""), &name, 160.0, 80.0).into_any_element();
         let kicker = std::iter::once("ARTIST".to_string())
             .chain(info.map(|i| i.genres.iter().take(2).map(|g| g.to_uppercase()).collect::<Vec<_>>()).unwrap_or_default())
             .collect::<Vec<_>>()
@@ -174,10 +171,7 @@ impl Crate {
             .enumerate()
             .map(|(n, (tr, album_key, album_title, plays))| {
                 let tk = tr.rating_key.clone();
-                let cover = match self.art.get(&tr.thumb).cloned() {
-                    Some(i) => img(i).size(px(44.0)).flex_none().rounded(px(4.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => gpui::img(self.mark(crate::art::placeholder_for(&tr.thumb))).size(px(44.0)).flex_none().rounded(px(4.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-                };
+                let cover = self.cover_or_mark(&tr.thumb, "", 44.0, 4.0);
                 div()
                     .id(("pop", n))
                     .h(px(56.0))
@@ -281,10 +275,7 @@ impl Crate {
             .filter(|(_, a)| kind_of(a) == tab)
             .map(|(ix, a)| {
                 let ix = *ix;
-                let cover = match self.art.get(&a.thumb).cloned() {
-                    Some(i) => img(i).size(px(card_w)).rounded(px(8.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => gpui::img(self.mark(crate::art::placeholder_for(&a.thumb))).size(px(card_w)).rounded(px(8.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-                };
+                let cover = self.cover_image(&a.thumb, "", card_w, 8.0).into_any_element();
                 div()
                     .id(("aa", ix))
                     .w(px(card_w))
@@ -339,10 +330,7 @@ impl Crate {
             .enumerate()
             .map(|(i, (k, n))| {
                 let thumb = sonic_thumbs.get(&k).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| format!("/library/metadata/{k}/thumb"));
-                let face = match self.art.get(&thumb).cloned() {
-                    Some(im) => img(im).size(px(92.0)).rounded(px(46.0)).object_fit(ObjectFit::Cover).into_any_element(),
-                    None => gpui::img(self.mark(crate::art::placeholder_for(&thumb))).size(px(92.0)).rounded(px(46.0)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
-                };
+                let face = self.cover_image(&thumb, "", 92.0, 46.0).into_any_element();
                 let n2 = n.clone();
                 div()
                     .id(("sim", i))
