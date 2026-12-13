@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "crate-player"
-version = "0.5.0"
+version = "0.6.0-dev"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1214,6 +1214,7 @@ dependencies = [
  "gpui-pre-platform",
  "log",
  "mpris-server",
+ "notify",
  "pipewire",
  "reqwest",
  "rtrb",

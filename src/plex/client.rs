@@ -129,20 +129,25 @@ impl Client {
         use std::sync::atomic::Ordering;
         let mut digest = Sha256::new();
         use tokio::io::AsyncWriteExt;
-        let request = if crate::providers::external(part_key) {
-            self.library()?.download(part_key)?
+        let (request, auth) = if crate::providers::external(part_key) {
+            let (request, session) = self.library()?.download(part_key)?;
+            (request, Some(session))
         } else {
-            self.request(Method::GET, part_key).header("X-Plex-Client-Identifier", client_id())
+            (self.request(Method::GET, part_key).header("X-Plex-Client-Identifier", client_id()), None)
         };
         let send = request
             // A whole album file over a slow link: no overall limit (the
             // answer and each chunk are watched below).
             .timeout(std::time::Duration::from_secs(24 * 3600))
             .send();
-        let mut res = tokio::time::timeout(std::time::Duration::from_secs(30), send)
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), send)
             .await
-            .map_err(|_| anyhow::anyhow!("server didn't answer"))??
-            .error_for_status()?;
+            .map_err(|_| anyhow::anyhow!("server didn't answer"))??;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && let Some(session) = auth {
+            session.reject();
+            anyhow::bail!("Sign in to Jellyfin again in Music sources");
+        }
+        let mut res = response.error_for_status()?;
         anyhow::ensure!(res.status() == reqwest::StatusCode::OK, "unexpected audio response: {}", res.status());
         if let Some(dir) = dest.parent() {
             tokio::fs::create_dir_all(dir).await?;

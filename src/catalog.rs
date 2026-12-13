@@ -155,6 +155,35 @@ impl Catalog {
 }
 
 impl Crate {
+    // File notifications update local views without starting another server
+    // refresh or postponing the next scheduled remote sync.
+    fn local_music_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(lib) = self.plex.sources.clone() else { return };
+        let index = lib.index();
+        if let Some(home) = &mut self.home {
+            lib.update_home_sources(home);
+            let thumbs: Vec<_> = home.rows.iter().filter(|row| crate::providers::local_key(&row.id))
+                .flat_map(|row| row.items.iter().map(|item| item.thumb.clone())).collect();
+            for thumb in thumbs {
+                self.request_thumb(&thumb);
+            }
+        }
+        self.album_detail.retain(|key, _| !crate::providers::local_key(key));
+        if matches!(&self.view, View::Artist { key, .. } if crate::providers::local_key(key)) {
+            self.artist_generation += 1;
+        }
+        for page in self.navigation.pages_mut().chain(std::iter::once(&mut self.view)) {
+            page.refresh_local(&self.catalog.albums, &index);
+        }
+        if let View::Album { ix, .. } = self.view {
+            let album = self.catalog.albums[ix].clone();
+            if crate::providers::local_key(&album.rating_key) {
+                self.request_art(&album);
+                self.request_album_detail(album.rating_key, cx);
+            }
+        }
+    }
+
     pub(crate) fn receive_library(
         cx: &mut Context<Self>,
         mut albums_rx: mpsc::UnboundedReceiver<plex::AlbumResult>,
@@ -236,6 +265,14 @@ impl Crate {
                             }
                             if !this.catalog.replace(albums, &mut this.navigation, &mut this.view) {
                                 this.ui.cursor = None;
+                            }
+                            // A full refresh can win the race with the file-event
+                            // debounce and leave no subsequent local delta.
+                            if matches!(from, "local" | "plex") && this.plex.sources.as_ref().is_some_and(|lib|
+                                lib.sources.iter().any(|p| matches!(p, crate::providers::Provider::Local { .. })))
+                            {
+                                this.local_music_changed(cx);
+                                if from == "local" { this.sync_upcoming(); }
                             }
                             this.search_catalog_changed(cx);
                             // Mix collages read album covers: Home may have landed first.

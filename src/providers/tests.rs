@@ -31,13 +31,7 @@ async fn local_catalog_survives_restart_and_preserves_list_occurrences() -> Resu
     std::os::unix::fs::symlink(&song, root.join("link.wav"))?;
     let p = Config::folder(root.to_str().unwrap())?;
     let id = p.id();
-    let open = || {
-        Library::new(
-            Config { sources: vec![Config::folder(root.to_str().unwrap())?] },
-            false,
-            Connection::open(dir.path().join("db"))?,
-        )
-    };
+    let open = || Library::new(Config { sources: vec![p.clone()] }, false, Connection::open(dir.path().join("db"))?);
     let lib = open()?;
     let c = client(lib.clone());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -83,13 +77,14 @@ async fn local_catalog_survives_restart_and_preserves_list_occurrences() -> Resu
     assert!(c.playlists().await?.is_empty());
     assert!(song.exists());
     let old = lib.index();
-    let mut repeated = local::scan(&root, &id, &old)?.0;
+    let Provider::Local { registration, .. } = &p else { unreachable!() };
+    let mut repeated = local::scan(&root, &id, &old, registration.as_deref())?.0;
     repeated.push(repeated[0].clone());
     assert!(lib.replace(&id, repeated).is_err());
     lib.reload()?;
     assert_eq!(lib.index().albums.len(), 1);
     std::fs::remove_file(song)?;
-    lib.replace(&id, local::scan(&root, &id, &old)?.0)?;
+    lib.replace(&id, local::scan(&root, &id, &old, registration.as_deref())?.0)?;
     lib.reload()?;
     assert!(lib.index().albums.is_empty());
     Ok(())
@@ -136,7 +131,11 @@ fn fixture(replies: Vec<serde_json::Value>) -> (String, std::thread::JoinHandle<
             let mut bytes = vec![0; n];
             input.read_exact(&mut bytes).unwrap();
             requests.push(format!("{head}\n{}", String::from_utf8_lossy(&bytes)));
-            let status = if reply == json!("rejected") { "401 Unauthorized" } else { "200 OK" };
+            let status = match reply.as_str() {
+                Some("rejected") => "401 Unauthorized",
+                Some("restarting") => "503 Service Unavailable",
+                _ => "200 OK",
+            };
             let data = reply.to_string();
             write!(
                 s,
@@ -274,7 +273,7 @@ fn tagged_formats_and_embedded_cover() -> Result<()> {
         ]);
         run(&args)?;
     }
-    let items = local::scan(dir.path(), "src-ltest", &Index::default())?.0;
+    let items = local::scan(dir.path(), "src-ltest", &Index::default(), None)?.0;
     assert_eq!(items.len(), 6);
     assert!(items.iter().any(|e| e.codec == "alac"));
     for entry in items {
@@ -343,23 +342,36 @@ fn scan_preserves_unreadable_subtrees_and_rejects_an_empty_replacement_root() ->
     fs::create_dir_all(&sub)?;
     wav(&sub.join("first.wav"));
     let id = Config::folder(root.to_str().unwrap())?.id();
-    let old = Index::build(local::scan(&root, &id, &Index::default())?.0);
+    let old = Index::build(local::scan(&root, &id, &Index::default(), None)?.0);
     assert_eq!(old.entries.len(), 1);
     wav(&root.join("second.wav"));
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))?;
-    let entries = local::scan(&root, &id, &old);
+    let entries = local::scan(&root, &id, &old, None);
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o700))?;
     assert_eq!(entries?.0.len(), 2);
     let mut detached = old;
     for entry in detached.entries.values_mut() {
         entry.mount = Some(sub.clone());
     }
-    let (preserved, skipped) = local::scan(&root, &id, &detached)?;
+    let (preserved, skipped) = local::scan(&root, &id, &detached, None)?;
     assert_eq!((preserved.len(), skipped), (2, 1));
     let old = detached;
     fs::rename(&root, dir.path().join("unmounted"))?;
     fs::create_dir(&root)?;
-    assert!(local::scan(&root, &id, &old).is_err());
+    assert!(local::scan(&root, &id, &old, None).is_err());
+    let replacement = Config::folder(root.to_str().unwrap())?;
+    assert_eq!(replacement.id(), id);
+    let Provider::Local { registration, .. } = &replacement else { unreachable!() };
+    assert!(local::scan(&root, &id, &old, registration.as_deref()).is_err());
+    wav(&root.join("new.wav"));
+    assert!(local::scan(&root, &id, &old, None).is_err());
+    let (new, skipped) = local::scan(&root, &id, &old, registration.as_deref())?;
+    assert_eq!((new.len(), skipped), (1, 0));
+    assert_eq!(new[0].path.as_ref().unwrap(), &root.join("new.wav"));
+    let accepted = Index::build(new);
+    fs::rename(&root, dir.path().join("second-unmount"))?;
+    fs::create_dir(&root)?;
+    assert!(local::scan(&root, &id, &accepted, registration.as_deref()).is_err());
     Ok(())
 }
 
@@ -412,7 +424,7 @@ async fn unavailable_plex_preserves_local_home_and_lists() -> Result<()> {
     let folder = Config::folder(dir.path().to_str().unwrap())?;
     let id = folder.id();
     let lib = Library::new(Config { sources: vec![folder] }, true, Connection::open_in_memory()?)?;
-    lib.replace(&id, local::scan(dir.path(), &id, &Index::default())?.0)?;
+    lib.replace(&id, local::scan(dir.path(), &id, &Index::default(), None)?.0)?;
     lib.reload()?;
     lib.db.lock().unwrap().execute("INSERT INTO lists(name) VALUES('Local')", [])?;
     // An unsupported scheme fails locally without any network request.
@@ -423,5 +435,273 @@ async fn unavailable_plex_preserves_local_home_and_lists() -> Result<()> {
     assert_eq!(home.rows[0].id, id);
     assert_eq!(home.playlists[0].title, "Local");
     assert_eq!(c.playlists().await?[0].title, "Local");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_nested_mount_warns_without_failing_refresh_and_can_be_replaced() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let sub = root.join("nested");
+    std::fs::create_dir(&sub)?;
+    wav(&sub.join("original.wav"));
+    let cfg: Config = toml::from_str(&format!("[[sources]]\nkind='local'\nfolder='{}'", root.display()))?;
+    let id = cfg.sources[0].id();
+    let lib = Library::new(cfg, false, Connection::open_in_memory()?)?;
+    let (mut entries, _) = local::scan(root, &id, &Index::default(), None)?;
+    entries[0].mount = Some(sub.clone());
+    // Match the 0.5.0 blob format, including the full 128-bit file stamp.
+    assert!(!serde_json::to_string(&entries[0])?.contains("registration"));
+    lib.replace(&id, entries)?;
+    lib.reload()?;
+    std::fs::rename(sub.join("original.wav"), sub.join("moved.wav"))?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reload, rr) = tokio::sync::mpsc::unbounded_channel();
+    drop(reload);
+    lib.sync(client(lib.clone()), String::new(), tx, rr).await;
+    assert_eq!(rx.recv().await.unwrap().0, "cache");
+    assert_eq!(rx.recv().await.unwrap().1?.len(), 1);
+    assert!(lib.status.read().unwrap().is_empty());
+    assert_eq!(lib.warnings.read().unwrap().len(), 1);
+    Config::add(Config::folder(root.to_str().unwrap())?)?;
+    let Provider::Local { registration, .. } = &Config::load()?.sources[0] else { unreachable!() };
+    let (new, skipped) = local::scan(root, &id, &lib.index(), registration.as_deref())?;
+    assert_eq!(skipped, 0);
+    assert_eq!(new[0].path.as_ref().unwrap(), &sub.join("moved.wav"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_download_blocks_future_requests_without_replacing_the_file() -> Result<()> {
+    let (url, server) = fixture(vec![login(), json!({"Id":"ab"}), json!("rejected")]);
+    let p = Config::login(url, "user".into(), "pw".into()).await?;
+    let key = jellyfin::entry(&p.id(), &item())?.track.part_key;
+    let lib = Library::new(Config { sources: vec![p] }, false, Connection::open_in_memory()?)?;
+    let Provider::Jellyfin(s) = &lib.sources[0] else { unreachable!() };
+    s.verify().await?;
+    let c = client(lib.clone());
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("kept.flac");
+    std::fs::write(&dest, b"kept")?;
+    for _ in 0..2 {
+        let e = c.download(&key, &dest, Default::default(), Default::default()).await.unwrap_err();
+        assert!(e.to_string().contains("Sign in"));
+    }
+    assert!(s.auth.rejected());
+    assert_eq!(std::fs::read(dest)?, b"kept");
+    assert_eq!(server.join().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn readding_a_folder_retains_unreadable_tracks_and_reports_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let sub = root.join("nested");
+    std::fs::create_dir(&sub)?;
+    let path = sub.join("bad.wav");
+    wav(&path);
+    let id = Config::folder(root.to_str().unwrap())?.id();
+    let mut old = Index::build(local::scan(root, &id, &Index::default(), None)?.0);
+    old.entries.values_mut().next().unwrap().mount = Some(sub.clone());
+    std::fs::write(&path, b"unreadable")?;
+    std::fs::write(sub.join("._song.mp3"), b"sidecar")?;
+    wav(&sub.join("good.wav"));
+    let (new, skipped) = local::scan(root, &id, &old, Some("accepted"))?;
+    assert_eq!((new.len(), skipped), (2, 1));
+    assert!(new.iter().all(|e| e.registration.as_deref() == Some("accepted") && e.mount.is_none()));
+    wav(&sub.join("another.wav"));
+    let (next, skipped) = local::scan(root, &id, &Index::build(new), Some("accepted"))?;
+    assert_eq!((next.len(), skipped), (3, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_server_recovers_after_a_temporary_public_probe_failure() -> Result<()> {
+    let (url, server) = fixture(vec![login(), json!({"Id":"ab"}), json!("restarting"), json!({"Id":"ab"})]);
+    let Provider::Jellyfin(s) = Config::login(url, "user".into(), "pw".into()).await? else { unreachable!() };
+    s.verify().await?;
+    s.verify().await?;
+    assert!(s.header().is_ok());
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1..].iter().all(|r| r.contains("/System/Info/Public") && !r.contains("fixtureSecret")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn watcher_tracks_file_and_directory_changes_without_a_server_refresh() -> Result<()> {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("music");
+    std::fs::create_dir(&root)?;
+    wav(&root.join("keep.wav"));
+    let folder = Config::folder(root.to_str().unwrap())?;
+    let lib = Library::new(Config { sources: vec![folder] }, false, Connection::open_in_memory()?)?;
+    let c = client(lib.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reload, rr) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn({
+        let c = c.clone();
+        let lib = lib.clone();
+        async move { lib.sync(c, "music".into(), tx, rr).await }
+    });
+    async fn next(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::plex::AlbumResult>,
+    ) -> Result<Option<crate::plex::AlbumResult>> {
+        Ok(timeout(Duration::from_secs(10), rx.recv()).await?)
+    }
+    let writes = || lib.db.lock().unwrap().total_changes();
+    let (from, res) = next(&mut rx).await?.unwrap();
+    assert_eq!(from, "plex");
+    let mut home = c.home("").await?;
+    assert_eq!(res?.len(), 1);
+    assert_eq!(writes(), 1);
+    reload.send(())?;
+    assert_eq!(next(&mut rx).await?.unwrap().0, "plex");
+    assert_eq!(writes(), 1, "unchanged scans must not rewrite rows");
+    let new = root.join("new.wav");
+    wav(&new);
+    let (from, res) = next(&mut rx).await?.unwrap();
+    assert_eq!(from, "local");
+    res?;
+    assert_eq!(writes(), 2);
+    assert_eq!(lib.index().entries.len(), 2);
+    assert_eq!(c.search("new", "").await?.len(), 1);
+    let moved = root.join("moved.wav");
+    std::fs::rename(&new, &moved)?;
+    assert_eq!(next(&mut rx).await?.unwrap().0, "local");
+    assert_eq!(writes(), 4);
+    assert!(c.search("new", "").await?.is_empty());
+    assert_eq!(c.search("moved", "").await?.len(), 1);
+    std::fs::remove_file(&moved)?;
+    assert_eq!(next(&mut rx).await?.unwrap().0, "local");
+    assert_eq!(writes(), 5);
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other)?;
+    wav(&other.join("incoming.wav"));
+    std::fs::rename(&other, root.join("album"))?;
+    assert_eq!(next(&mut rx).await?.unwrap().0, "local");
+    lib.update_home_sources(&mut home);
+    assert_eq!(home.rows.len(), 1);
+    assert_eq!(home.rows[0].items.len(), 2);
+    std::fs::rename(root.join("album"), &other)?;
+    assert_eq!(next(&mut rx).await?.unwrap().0, "local");
+    assert_eq!(lib.index().entries.len(), 1);
+    assert_eq!(writes(), 7);
+    drop(reload);
+    timeout(Duration::from_secs(5), task).await??;
+    Ok(())
+}
+
+#[test]
+fn targeted_scan_reconciles_only_selected_tracks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = root.join("one.wav");
+    let second = root.join("two.wav");
+    wav(&first);
+    wav(&second);
+    let p = Config::folder(root.to_str().unwrap())?;
+    let id = p.id();
+    let lib = Library::new(Config { sources: vec![p] }, false, Connection::open_in_memory()?)?;
+    local::refresh(&lib, root, &id, None, None)?;
+    lib.reload()?;
+    let writes = || lib.db.lock().unwrap().total_changes();
+    assert_eq!(writes(), 2);
+    std::fs::remove_file(&second)?;
+    let change = || watch::Changes::file(first.clone());
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(change()))?, (false, 0));
+    assert_eq!(writes(), 2);
+    std::fs::write(&first, b"incomplete")?;
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(change()))?, (false, 1));
+    assert_eq!(writes(), 2);
+    wav(&first);
+    std::fs::OpenOptions::new().append(true).open(&first)?.write_all(&[0, 0])?;
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(change()))?, (true, 0));
+    assert_eq!(writes(), 3);
+    lib.reload()?;
+    assert_eq!(lib.index().entries.len(), 2);
+    assert_eq!(local::refresh(&lib, root, &id, None, None)?, (true, 0));
+    assert_eq!(writes(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_directory_does_not_disable_watches_and_refresh_repairs_them() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let root = tempfile::tempdir()?;
+    let closed = root.path().join("lost+found");
+    let open = root.path().join("music");
+    std::fs::create_dir(&closed)?;
+    std::fs::create_dir(&open)?;
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))?;
+    let source = Config::folder(root.path().to_str().unwrap())?;
+    let watches = watch::Watches::default();
+    watches.register(std::slice::from_ref(&source));
+    wav(&open.join("first.wav"));
+    let first = tokio::time::timeout(Duration::from_secs(5), watches.batch()).await;
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))?;
+    assert!(first?.contains_key(&source.id()));
+    watches.register(std::slice::from_ref(&source));
+    wav(&closed.join("restored.wav"));
+    let restored = tokio::time::timeout(Duration::from_secs(5), watches.batch()).await?;
+    assert!(restored.contains_key(&source.id()));
+    Ok(())
+}
+
+#[test]
+fn a_full_refresh_updates_open_local_pages_even_when_the_watch_batch_is_a_noop() -> Result<()> {
+    use crate::View;
+    let root = tempfile::tempdir()?;
+    let folder = Config::folder(root.path().to_str().unwrap())?;
+    let id = folder.id();
+    let lib = Library::new(Config { sources: vec![folder] }, false, Connection::open_in_memory()?)?;
+    let first = root.path().join("one.wav");
+    let second = root.path().join("two.wav");
+    wav(&first);
+    local::refresh(&lib, root.path(), &id, None, None)?;
+    lib.reload()?;
+    let mut album = View::Album { ix: 0, tracks: Some(vec![]) };
+    let mut artist = View::Artist { key: lib.snapshot()?[0].artist_key.clone(), name: String::new(), info: None };
+    wav(&second);
+    local::refresh(&lib, root.path(), &id, None, None)?;
+    lib.reload()?;
+    assert_eq!(local::refresh(&lib, root.path(), &id, None, Some(watch::Changes::file(second.clone())))?, (false, 0));
+    album.refresh_local(&lib.snapshot()?, &lib.index());
+    artist.refresh_local(&lib.snapshot()?, &lib.index());
+    assert!(matches!(album,View::Album{tracks:Some(t),..} if t.len()==2));
+    assert!(matches!(&artist,View::Artist{info:Some(info),..} if info.popular.len()==2));
+    std::fs::remove_file(first)?;
+    std::fs::remove_file(second)?;
+    local::refresh(&lib, root.path(), &id, None, None)?;
+    lib.reload()?;
+    artist.refresh_local(&lib.snapshot()?, &lib.index());
+    assert!(matches!(artist, View::Library));
+    Ok(())
+}
+
+#[test]
+fn an_unrelated_watch_event_keeps_warnings_and_skips_other_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = root.join("first.wav");
+    let other = root.join("other.wav");
+    let folder = Config::folder(root.to_str().unwrap())?;
+    let id = folder.id();
+    let lib = Library::new(Config { sources: vec![folder] }, false, Connection::open_in_memory()?)?;
+    wav(&first);
+    wav(&other);
+    local::refresh(&lib, root, &id, None, None)?;
+    lib.reload()?;
+    std::fs::write(&first, b"broken")?;
+    assert_eq!(local::refresh(&lib, root, &id, None, None)?, (false, 1));
+    wav(&first);
+    std::fs::remove_file(&other)?;
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(watch::Changes::file(other)))?, (true, 1));
+    lib.reload()?;
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(watch::Changes::file(first)))?.1, 0);
     Ok(())
 }

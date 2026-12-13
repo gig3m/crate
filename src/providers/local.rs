@@ -67,7 +67,70 @@ fn read(path: &Path, codec: &str) -> Result<(Track, String, Option<Vec<u8>>, boo
     Ok((track, year, art, alac))
 }
 
-pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, usize)> {
+pub(super) fn audio_path(path: &Path) -> bool {
+    let codec = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    matches!(codec.as_str(), "wav" | "flac" | "mp3" | "m4a" | "m4b" | "mp4" | "ogg" | "oga" | "opus" | "aac")
+}
+
+fn track_key(id: &str, path: &Path) -> Option<String> {
+    Some(format!("{id}-t{}", hash(path.to_str()?)))
+}
+
+pub(super) fn refresh(
+    lib: &Library,
+    root: &Path,
+    id: &str,
+    registration: Option<&str>,
+    events: Option<watch::Changes>,
+) -> Result<(bool, usize)> {
+    use std::os::unix::fs::MetadataExt;
+    let old = lib.index();
+    let mut selection = events.and_then(|changes| changes.paths(id, &old));
+    if let Some(paths) = &selection {
+        if paths.is_empty() {
+            return Ok((false, lib.unavailable.lock().unwrap().get(id).map_or(0, HashSet::len)));
+        }
+        let meta = root.metadata()?;
+        let identity = Some((meta.dev(), meta.ino()));
+        // A partial scan cannot authorize replacing a drive or clearing a
+        // mount warning. Run all the normal safeguards in those cases.
+        if old
+            .entries
+            .values()
+            .filter(|e| e.track.rating_key.starts_with(id))
+            .any(|e| e.root != identity || e.registration.as_deref() != registration || e.mount.is_some())
+        {
+            selection = None;
+        }
+    }
+    let (items, skipped) = scan_inner(root, id, &old, registration, selection.as_ref())?;
+    let keys = selection.as_ref().map(|paths| paths.iter().filter_map(|p| track_key(id, p)).collect());
+    let changed = lib.write_media(id, items, keys)?;
+    // An event for one file can clear its warning, but cannot tell us
+    // whether any other file or directory is now readable.
+    let mut unavailable = lib.unavailable.lock().unwrap();
+    let pending = unavailable.entry(id.to_owned()).or_default();
+    if let Some(paths) = selection {
+        pending.retain(|p| !paths.contains(p));
+        pending.extend(skipped);
+    } else {
+        *pending = skipped;
+    }
+    Ok((changed, pending.len()))
+}
+
+#[cfg(test)]
+pub(super) fn scan(root: &Path, id: &str, previous: &Index, registration: Option<&str>) -> Result<(Vec<Entry>, usize)> {
+    scan_inner(root, id, previous, registration, None).map(|(items, skipped)| (items, skipped.len()))
+}
+
+fn scan_inner(
+    root: &Path,
+    id: &str,
+    previous: &Index,
+    registration: Option<&str>,
+    selection: Option<&HashSet<PathBuf>>,
+) -> Result<(Vec<Entry>, HashSet<PathBuf>)> {
     ensure!(root.canonicalize()? == root && root.is_dir(), "Music folder unavailable");
     use std::os::unix::fs::MetadataExt;
     let root_id = || -> Result<_> {
@@ -75,21 +138,35 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
         Ok((meta.dev(), meta.ino()))
     };
     let identity = root_id()?;
+    // A new registration requests a clean scan even if the path is the
+    // same. Do not discard a previous catalog for an empty mount point.
+    let reset =
+        previous.entries.values().any(|e| e.track.rating_key.starts_with(id) && e.registration.as_deref() != registration);
+    let empty = Index::default();
+    let old = if reset { &empty } else { previous };
+    let selected = |p: &Path| selection.is_none_or(|paths| paths.contains(p));
+    let ancestors = selection.map(|paths| paths.iter().flat_map(|p| p.ancestors()).collect::<HashSet<_>>());
     let mut items = vec![];
     let mut unreadable = vec![];
+    let mut damaged = HashMap::new();
     // A drive mounted under the music folder may disappear independently.
     // Keep its rows until its mount point is on a distinct device again.
     let mounts: HashSet<_> =
         old.entries.values().filter(|e| e.track.rating_key.starts_with(id)).filter_map(|e| e.mount.as_ref()).collect();
+    let mounted = |path: &Path| {
+        path.metadata().ok().zip(path.parent().and_then(|p| p.metadata().ok())).is_some_and(|(m, p)| m.dev() != p.dev())
+    };
     for path in mounts {
-        let mounted =
-            path.metadata().ok().zip(path.parent().and_then(|p| p.metadata().ok())).is_some_and(|(m, p)| m.dev() != p.dev());
-        if !mounted {
+        if !mounted(path) {
             unreadable.push(path.clone());
         }
     }
     let mut mount_cache = HashMap::new();
-    for item in walkdir::WalkDir::new(root).sort_by_file_name() {
+    for item in walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|item| ancestors.as_ref().is_none_or(|paths| paths.contains(item.path())))
+    {
         let item = match item {
             Ok(item) => item,
             Err(e) if e.depth() > 0 && e.path().is_some() => {
@@ -99,7 +176,7 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
             }
             Err(e) => return Err(e.into()),
         };
-        if !item.file_type().is_file() {
+        if !item.file_type().is_file() || !selected(item.path()) || !audio_path(item.path()) {
             continue;
         }
         let path = item.into_path();
@@ -107,11 +184,9 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
             continue;
         }
         let codec = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        if !matches!(codec.as_str(), "wav" | "flac" | "mp3" | "m4a" | "m4b" | "mp4" | "ogg" | "oga" | "opus" | "aac") {
+        let Some(key) = track_key(id, &path) else {
             continue;
-        }
-        let Some(name) = path.to_str() else { continue };
-        let key = format!("{id}-t{}", hash(name));
+        };
         let m = match path.metadata() {
             Ok(m) => m,
             Err(e) => {
@@ -142,7 +217,9 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
         };
         let stamp =
             m.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() ^ ((m.len() as u128) << 64);
-        if let Some(e) = old.entries.get(&key).filter(|e| e.stamp == stamp) {
+        if selection.is_none()
+            && let Some(e) = old.entries.get(&key).filter(|e| e.stamp == stamp)
+        {
             let mut saved = e.clone();
             saved.mount = mount;
             items.push(saved);
@@ -152,8 +229,10 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[crate] skipping {} ({e})", path.display());
-                if let Some(e) = old.entries.get(&key) {
-                    items.push(e.clone())
+                // Files with a media extension can be sidecars or video.
+                // Warn only when a known track has become unreadable.
+                if previous.entries.contains_key(&key) {
+                    damaged.insert(key, mount);
                 }
                 continue;
             }
@@ -176,27 +255,43 @@ pub(super) fn scan(root: &Path, id: &str, old: &Index) -> Result<(Vec<Entry>, us
             codec,
             added_at,
             root: Some(identity),
+            registration: registration.map(str::to_owned),
             mount,
             album_favorite: None,
         });
     }
     ensure!(identity == root_id()?, "Music drive changed during scan");
+    ensure!(!reset || !items.is_empty(), "No readable music found in the replacement folder. Keeping the previous catalog");
     let mut seen: HashSet<_> = items.iter().map(|e| e.track.rating_key.clone()).collect();
     let overlap = seen.iter().any(|k| old.entries.contains_key(k));
-    for e in old.entries.values().filter(|e| e.track.rating_key.starts_with(id)) {
-        if e.root != Some(identity) && !overlap {
-            anyhow::bail!("Music drive is not mounted")
+    for e in previous.entries.values().filter(|e| e.track.rating_key.starts_with(id)) {
+        if !reset && e.root != Some(identity) && !overlap {
+            anyhow::bail!("Music drive unavailable or changed. Re-add this folder in Music sources to accept a new layout")
         }
-        if e.path.as_ref().is_some_and(|p| unreadable.iter().any(|prefix| p.starts_with(prefix)))
+        if e.path.as_ref().is_some_and(|p| !selected(p)) {
+            continue;
+        }
+        if (damaged.contains_key(&e.track.rating_key)
+            || e.path.as_ref().is_some_and(|p| unreadable.iter().any(|prefix| p.starts_with(prefix))))
             && seen.insert(e.track.rating_key.clone())
         {
-            items.push(e.clone());
+            let mut saved = e.clone();
+            if let Some(current) = damaged.get(&e.track.rating_key) {
+                saved.mount = current.clone();
+            } else if reset {
+                saved.mount = saved.mount.filter(|path| mounted(path));
+            }
+            if reset {
+                saved.registration = registration.map(str::to_owned);
+            }
+            items.push(saved);
         }
     }
     for e in &mut items {
         e.root = Some(identity);
     }
-    Ok((items, unreadable.len()))
+    unreadable.extend(damaged.keys().filter_map(|key| previous.entries.get(key)?.path.clone()));
+    Ok((items, unreadable.into_iter().collect()))
 }
 
 pub(super) fn cover(entry: &Entry) -> Result<Vec<u8>> {

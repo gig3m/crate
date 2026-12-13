@@ -565,8 +565,10 @@ impl Crate {
         let mut col = col.when(self.plex.has_plex(), |d|d.child(top).child(stations_section));
         if let Some(lib) = &self.plex.sources {
             let errors = lib.status.read().unwrap();
-            if home.rows.is_empty() || !errors.is_empty() {
-                let msg = errors.first().cloned().unwrap_or_else(|| if self.catalog.library_fetching {
+            let warnings = lib.warnings.read().unwrap();
+            let expired = lib.expired_session();
+            if home.rows.is_empty() || !errors.is_empty() || !warnings.is_empty() || expired.is_some() {
+                let msg = expired.or_else(|| errors.first().or_else(|| warnings.first()).cloned()).unwrap_or_else(|| if self.catalog.library_fetching {
                     "Scanning music sources…".into()
                 } else { "No albums yet. Add music or refresh your library.".into() });
                 col = col.child(div().flex().gap(px(12.0)).items_center().child(div().text_color(rgb(t.text2)).child(msg))

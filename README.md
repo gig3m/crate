@@ -79,11 +79,18 @@ the gear menu. This closes the player and opens setup. You can also run
   FLAC, ALAC, MP3, AAC, Vorbis, Opus and WAV files. It reads tags and
   embedded JPEG or PNG covers, and checks for folder art such as
   `cover.jpg`. Symlinks are skipped. Removing a source preserves the files.
+  If you replace a drive or convert a mounted subfolder to a regular folder,
+  add the same path again through **Music sources… → Local folder** to accept
+  the new layout. Crate keeps the previous catalog if the replacement scan
+  finds no readable music. Reconnect any nested drives before re-adding
+  the folder so their tracks are included in the new layout.
 - **Jellyfin** — Enter the server URL, username and password. Include the
   base path if there is one. Remote servers require HTTPS. On a trusted LAN,
   HTTP sends the password and session token in clear text. Crate saves the
   session token and server details in `~/.config/crate/sources.toml` with
   owner-only permissions. Removing the source forgets the local sign-in.
+  If the session expires, sign in again through **Music sources… → Jellyfin**
+  with the same server and account. You can leave the existing entry in place.
 - **Sign in with Plex** — Approve the code in your browser and select a music
   library. You can also enter a server address and token by hand. Crate
   saves the account in `~/.config/crate/account.toml` with owner-only
@@ -133,10 +140,15 @@ to resume from the saved position.
 
 ## Library refresh and offline files
 
-Choose **Refresh library** in the gear menu to scan all sources. Crate
-shows the cached catalog while checking for updates. Once the
+Crate watches local music folders while it runs. It groups file changes
+and updates the affected tracks. Moving a folder or receiving too many
+events at once triggers a scan of that source. If your filesystem does
+not report changes, choose **Refresh library** in the gear menu to scan
+all sources. Crate shows the cached catalog while checking for updates. Once the
 catalog is ten minutes old, returning to Crate or opening Albums or Artists
 triggers a background refresh. A failed refresh leaves the current list in place.
+An unreadable subfolder shows a warning on Home. Crate keeps its cached rows
+and refreshes readable folders on the normal schedule.
 
 On the Offline page, choose **Check files** when downloads are idle to find
 missing, unreadable, truncated or changed tracks. Crate compares each file with the size

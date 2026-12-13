@@ -54,7 +54,7 @@ jobs:
           cp LICENSE README.md dist/
           tar -C dist -czf "$name" .
           sha256sum "$name" > "$name.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: crate-player-${{ matrix.arch }}
           path: crate-player-${{ matrix.arch }}-linux.tar.gz*
@@ -67,7 +67,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

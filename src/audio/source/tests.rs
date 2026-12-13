@@ -152,7 +152,7 @@ fn stop_interrupts_a_stalled_read_and_discards_the_late_body() {
         let _ = socket.write_all(b"def");
     });
     let stop = Arc::new(AtomicBool::new(false));
-    let mut input = Progressive::start(&url, "fixture", CLIENT, &cache, stop.clone()).unwrap();
+    let mut input = Progressive::start(&url, "fixture", CLIENT, &cache, stop.clone(), None).unwrap();
     input.read_exact(&mut [0; 3]).unwrap();
     let state = input.st.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -193,4 +193,47 @@ fn jellyfin_stream_and_range_retry_use_only_its_own_authorization() {
     for r in requests {
         assert!(r.contains("authorization: fixture") && !r.contains("x-plex"));
     }
+}
+
+#[test]
+fn jellyfin_rejection_stops_queued_tracks_and_range_retries() {
+    const DENIED: &str = "401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+    for script in [vec![DENIED], vec![CUT, DENIED]] {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = script.len();
+        let (mut src, server) = fixture(dir.path(), script);
+        let auth = Arc::new(JellyfinAuth::default());
+        auth.set(Some("fixture".into()));
+        if let Source::Http { jellyfin, url, .. } = &mut src {
+            *jellyfin = Some(auth.clone());
+            url.push_str("?static=true");
+        }
+        assert!(read(&src).is_err());
+        assert_eq!(server.join().unwrap().len(), expected);
+        auth.set(Some("stale identity response".into()));
+        assert!(auth.rejected());
+        assert!(read(&src).unwrap_err().to_string().contains("Sign in"));
+    }
+}
+
+#[test]
+fn jellyfin_resume_waits_for_reverification_after_a_dropped_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut src, server) = fixture(dir.path(), vec![CUT, "206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nETag: \"one\"\r\n\r\ndef"]);
+    let auth = Arc::new(JellyfinAuth::default());
+    auth.set(Some("fixture".into()));
+    if let Source::Http { jellyfin, url, .. } = &mut src {
+        *jellyfin = Some(auth.clone());
+        url.push_str("?static=true");
+    }
+    let mut input = src.open(Arc::default()).unwrap();
+    input.read_exact(&mut [0; 3]).unwrap();
+    auth.set(None);
+    thread::sleep(Duration::from_millis(750));
+    assert!(!server.is_finished());
+    auth.set(Some("fixture".into()));
+    let mut rest = Vec::new();
+    input.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"def");
+    assert_eq!(server.join().unwrap().len(), 2);
 }

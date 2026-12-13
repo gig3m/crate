@@ -4,6 +4,7 @@ mod jellyfin;
 pub(crate) mod lists;
 mod local;
 mod routing;
+mod watch;
 use crate::plex::{Album, Client, Playlist, Track};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
@@ -31,19 +32,23 @@ pub fn jelly(key: &str) -> bool {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Provider {
-    Local { folder: PathBuf },
+    Local {
+        folder: PathBuf,
+        #[serde(default)]
+        registration: Option<String>,
+    },
     Jellyfin(jellyfin::Server),
 }
 impl Provider {
     pub fn id(&self) -> String {
         match self {
-            Self::Local { folder } => format!("src-l{}", hash(&folder.to_string_lossy())),
+            Self::Local { folder, .. } => format!("src-l{}", hash(&folder.to_string_lossy())),
             Self::Jellyfin(s) => format!("src-j{}", hash(&format!("{}:{}", s.server, s.user))),
         }
     }
     pub fn name(&self) -> String {
         match self {
-            Self::Local { folder } => folder.display().to_string(),
+            Self::Local { folder, .. } => folder.display().to_string(),
             Self::Jellyfin(s) => format!("Jellyfin · {}", s.base),
         }
     }
@@ -78,9 +83,9 @@ impl Config {
     pub fn add(source: Provider) -> Result<()> {
         let _guard = crate::account::lock()?;
         let mut cfg = Self::load()?;
-        if let Provider::Local { folder } = &source {
+        if let Provider::Local { folder, .. } = &source {
             for p in &cfg.sources {
-                if let Provider::Local { folder: old } = p {
+                if let Provider::Local { folder: old, .. } = p {
                     ensure!(
                         folder == old || (!folder.starts_with(old) && !old.starts_with(folder)),
                         "That folder overlaps another music source"
@@ -104,7 +109,10 @@ impl Config {
         let folder = std::fs::canonicalize(path)?;
         ensure!(folder.is_dir() && folder.to_str().is_some(), "Choose a music folder");
         std::fs::read_dir(&folder)?;
-        Ok(Provider::Local { folder })
+        // Re-adding the path explicitly accepts a changed drive layout.
+        // IDs stay path-based so playlists and ratings remain associated.
+        let registration = Some(std::fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().to_owned());
+        Ok(Provider::Local { folder, registration })
     }
     pub async fn login(url: String, name: String, password: String) -> Result<Provider> {
         Ok(Provider::Jellyfin(jellyfin::Server::login(url, name, password).await?))
@@ -130,6 +138,8 @@ struct Entry {
     added_at: i64,
     root: Option<(u64, u64)>,
     mount: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration: Option<String>,
     album_favorite: Option<bool>,
     codec: String,
 }
@@ -228,6 +238,8 @@ pub struct Library {
     data: RwLock<Arc<Index>>,
     pub plex: bool,
     pub status: RwLock<Vec<String>>,
+    pub warnings: RwLock<Vec<String>>,
+    unavailable: Mutex<HashMap<String, HashSet<PathBuf>>>,
     plex_home_cache: Mutex<Option<crate::plex::Home>>,
     // Sync runs one listing at a time per server. Track writes that happen
     // after it starts so an older page cannot undo them.
@@ -236,6 +248,12 @@ pub struct Library {
     sessions: Mutex<HashSet<String>>,
 }
 impl Library {
+    pub fn expired_session(&self) -> Option<String> {
+        self.sources.iter().find_map(|p| match p {
+            Provider::Jellyfin(s) if s.auth.rejected() => Some(format!("{} · Sign in again in Music sources", p.name())),
+            _ => None,
+        })
+    }
     pub fn artist_thumb(&self, key: &str) -> Option<String> {
         let index = self.index();
         let first = index.by_artist.get(key)?.first()?;
@@ -267,6 +285,8 @@ impl Library {
             data: Default::default(),
             plex,
             status: Default::default(),
+            warnings: Default::default(),
+            unavailable: Default::default(),
             plex_home_cache: Default::default(),
             rated_since_scan: Default::default(),
             list_cache: Default::default(),
@@ -293,11 +313,25 @@ impl Library {
         Ok(())
     }
     fn replace(&self, source: &str, entries: Vec<Entry>) -> Result<()> {
+        self.write_media(source, entries, None).map(|_| ())
+    }
+
+    // Reconcile a complete source or just the track IDs touched by a
+    // filesystem batch. Never delete a row outside that scope.
+    fn write_media(&self, source: &str, entries: Vec<Entry>, scope: Option<HashSet<String>>) -> Result<bool> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM media WHERE source=?", [source])?;
+        let mut stale = match scope {
+            Some(ids) => ids,
+            None => {
+                let mut stmt = tx.prepare("SELECT id FROM media WHERE source=?")?;
+                stmt.query_map([source], |row| row.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?
+            }
+        };
+        let mut changed = false;
         {
-            let mut insert = tx.prepare("INSERT INTO media VALUES(?,?,?)")?;
+            let mut insert=tx.prepare("INSERT INTO media VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET entry=excluded.entry WHERE media.source=excluded.source AND media.entry<>excluded.entry")?;
+            let mut seen = HashSet::new();
             // Jellyfin stores only a favorite flag. Preserve the exact local
             // star count until the flag changes on another client.
             let mut rating=tx.prepare("INSERT INTO rating(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value WHERE (rating.value IS NULL) != (excluded.value IS NULL)")?;
@@ -316,11 +350,19 @@ impl Library {
                     }
                 }
                 ensure!(e.track.rating_key.starts_with(source), "Wrong provider");
-                insert.execute(params![source, e.track.rating_key, serde_json::to_vec(&e)?])?;
+                stale.remove(&e.track.rating_key);
+                changed |= insert.execute(params![source, e.track.rating_key, serde_json::to_vec(&e)?])? > 0;
+                ensure!(seen.insert(e.track.rating_key), "Duplicate track in source");
+            }
+        }
+        {
+            let mut remove = tx.prepare("DELETE FROM media WHERE source=? AND id=?")?;
+            for key in stale {
+                changed |= remove.execute(params![source, key])? > 0;
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
     pub fn seed_plex(&self, albums: &[Album]) -> Result<()> {
         self.db.lock().unwrap().execute("INSERT OR IGNORE INTO albums VALUES('plex',?)", [serde_json::to_vec(albums)?])?;
@@ -343,6 +385,53 @@ impl Library {
         all.sort_by_key(|a| std::cmp::Reverse(a.added_at));
         Ok(all)
     }
+    async fn refreshed_snapshot(self: &Arc<Self>) -> Result<Arc<Vec<Album>>> {
+        let lib = self.clone();
+        tokio::task::spawn_blocking(move || {
+            lib.reload()?;
+            lib.snapshot().map(Arc::new)
+        })
+        .await?
+    }
+    async fn apply_watch_batch(
+        self: &Arc<Self>,
+        batch: HashMap<String, watch::Changes>,
+        watches: watch::Watches,
+        errors: &mut HashMap<String, String>,
+        warnings: &mut HashMap<String, String>,
+    ) -> bool {
+        let lib = self.clone();
+        let retry: HashSet<_> = errors.keys().cloned().collect();
+        let updates = tokio::task::spawn_blocking(move || lib.scan_batch(batch, &retry, &watches)).await;
+        let updates = match updates {
+            Ok(updates) => updates,
+            Err(e) => {
+                eprintln!("[crate] file change scan stopped ({e})");
+                return false;
+            }
+        };
+        let mut dirty = false;
+        for (id, name, result) in updates {
+            let (error, warning) = match result {
+                Ok((changed, n)) => {
+                    dirty |= changed;
+                    (None, (n > 0).then(|| format!("{name} · skipped {n} unavailable paths")))
+                }
+                Err(e) => (Some(format!("{name} · {e:#}")), None),
+            };
+            dirty |= errors.get(&id) != error.as_ref() || warnings.get(&id) != warning.as_ref();
+            errors.remove(&id);
+            warnings.remove(&id);
+            if let Some(e) = error {
+                errors.insert(id.clone(), e);
+            }
+            if let Some(w) = warning {
+                warnings.insert(id, w);
+            }
+        }
+        dirty
+    }
+
     pub async fn sync(
         self: &Arc<Self>,
         client: Client,
@@ -355,11 +444,21 @@ impl Library {
         {
             let _ = tx.send(("cache", Ok(Arc::new(old))));
         }
+        let mut watches = watch::Watches::default();
+        let mut next_probe = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut only: Option<HashSet<String>> = None;
         let mut errors = HashMap::new();
+        let mut warnings = HashMap::new();
         loop {
             let limited = only.take();
             if limited.is_none() {
+                let sources = self.sources.clone();
+                watches = tokio::task::spawn_blocking(move || {
+                    watches.register(&sources);
+                    watches
+                })
+                .await
+                .unwrap_or_default();
                 errors.clear();
             }
             let mut owners = HashMap::new();
@@ -372,7 +471,7 @@ impl Library {
                         .lock()
                         .unwrap()
                         .execute("INSERT OR REPLACE INTO albums VALUES ('plex',?)", [serde_json::to_vec(&albums)?])?;
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(None)
                 });
                 owners.insert(task.id(), "plex".to_string());
             }
@@ -386,18 +485,22 @@ impl Library {
                 let task = jobs.spawn(async move {
                     let id = provider.id();
                     lib.rated_since_scan.lock().unwrap().retain(|k| !k.starts_with(&id));
-                    let (entries, skipped) = match &provider {
-                        Provider::Local { folder } => {
-                            let (folder, id, old) = (folder.clone(), id.clone(), lib.index());
-                            tokio::task::spawn_blocking(move || local::scan(&folder, &id, &old)).await?
+                    let name = provider.name();
+                    let skipped = match provider {
+                        Provider::Local { folder, registration } => {
+                            tokio::task::spawn_blocking(move || local::refresh(&lib, &folder, &id, registration.as_deref(), None))
+                                .await?
+                                .with_context(|| name.clone())?
+                                .1
                         }
-                        Provider::Jellyfin(s) if verified => s.listing(&id).await.map(|v| (v, 0)),
-                        Provider::Jellyfin(s) => s.scan(&id).await.map(|v| (v, 0)),
-                    }
-                    .with_context(|| provider.name())?;
-                    tokio::task::spawn_blocking(move || lib.replace(&id, entries)).await??;
-                    ensure!(skipped == 0, "{} · skipped {skipped} unavailable paths", provider.name());
-                    Ok(())
+                        Provider::Jellyfin(s) => {
+                            let entries =
+                                if verified { s.listing(&id).await } else { s.scan(&id).await }.with_context(|| name.clone())?;
+                            tokio::task::spawn_blocking(move || lib.replace(&id, entries)).await??;
+                            0
+                        }
+                    };
+                    Ok((skipped > 0).then(|| format!("{name} · skipped {skipped} unavailable paths")))
                 });
                 owners.insert(task.id(), owner);
             }
@@ -408,39 +511,45 @@ impl Library {
                 };
                 let owner = owners.remove(&task).unwrap();
                 errors.remove(&owner);
-                if let Err(e) = result {
-                    errors.insert(owner, format!("{e:#}"));
+                warnings.remove(&owner);
+                match result {
+                    Ok(Some(warning)) => {
+                        warnings.insert(owner, warning);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        errors.insert(owner, format!("{e:#}"));
+                    }
                 }
+                *self.warnings.write().unwrap() = warnings.values().cloned().collect();
                 *self.status.write().unwrap() = errors.values().cloned().collect();
-                let lib = self.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    lib.reload()?;
-                    lib.snapshot()
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.into()));
+                let res = self.refreshed_snapshot().await;
                 let from = if jobs.is_empty() { "plex" } else { "source" };
-                if tx.send((from, res.map(Arc::new))).is_err() {
+                if tx.send((from, res)).is_err() {
                     return;
                 }
             }
             // A failed identity probe can recover without a restart. Never
             // automatically repeat a rejected authenticated request.
             loop {
-                if !self.sources.iter().any(|p| matches!(p,Provider::Jellyfin(s) if s.offline())) {
-                    if reload.recv().await.is_none() {
-                        return;
-                    }
-                    break;
-                }
+                let offline = self.sources.iter().any(|p| matches!(p,Provider::Jellyfin(s) if s.offline()));
                 tokio::select! {
+                    biased;
                     request=reload.recv()=>{if request.is_none(){return;} break;},
-                    _=tokio::time::sleep(std::time::Duration::from_secs(60))=>{
+                    _=tokio::time::sleep_until(next_probe), if offline=>{
+                        next_probe=tokio::time::Instant::now()+std::time::Duration::from_secs(60);
                         let mut ready=HashSet::new();
                         for p in &self.sources {
                             if let Provider::Jellyfin(s)=p && s.offline() && s.verify().await.is_ok(){ready.insert(p.id());}
                         }
                         if !ready.is_empty(){only=Some(ready);break;}
+                    }
+                    batch=watches.batch()=>{
+                        if self.apply_watch_batch(batch,watches.clone(),&mut errors,&mut warnings).await {
+                            *self.status.write().unwrap()=errors.values().cloned().collect();
+                            *self.warnings.write().unwrap()=warnings.values().cloned().collect();
+                            if tx.send(("local", self.refreshed_snapshot().await)).is_err(){return;}
+                        }
                     }
                 }
             }

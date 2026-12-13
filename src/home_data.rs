@@ -143,7 +143,11 @@ impl Crate {
         cx.notify();
     }
 
-    fn home_loaded(&mut self, home: plex::Home, cx: &mut Context<Self>) {
+    fn home_loaded(&mut self, mut home: plex::Home, cx: &mut Context<Self>) {
+        // A watched folder may have changed while the server request was in flight.
+        if let Some(lib) = &self.plex.sources {
+            lib.update_home_sources(&mut home);
+        }
         let first = self.home.is_none();
         // Recently Added (or the hero) names an album added since the
         // library loaded: fetch the list again so its card opens.

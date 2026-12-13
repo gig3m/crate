@@ -75,44 +75,7 @@ impl Client {
             Home::default()
         };
         home.playlists = self.merged_lists(lib).await?;
-        let index = lib.index();
-        for source in &lib.sources {
-            let id = source.id();
-            let items = index
-                .albums
-                .iter()
-                .filter(|a| a.rating_key.starts_with(&id))
-                .take(12)
-                .map(|a| HubItem {
-                    rating_key: a.rating_key.clone(),
-                    title: a.title.clone(),
-                    subtitle: a.artist.clone(),
-                    thumb: a.thumb.clone(),
-                    key: String::new(),
-                    format: index.format(&a.rating_key),
-                })
-                .collect::<Vec<_>>();
-            if !items.is_empty() {
-                home.rows.push(HubRow { id, title: source.name(), kind: "album".into(), items });
-            }
-        }
-        home.server = if lib.plex {
-            "Plex + sources".into()
-        } else if lib.sources.len() == 1 {
-            if matches!(lib.sources[0], Provider::Local { .. }) { "Local".into() } else { "Jellyfin".into() }
-        } else {
-            "All sources".into()
-        };
-        home.section_title = "Music".into();
-        for album in &index.albums {
-            if let Ok(y) = album.year.parse::<u32>() {
-                let decade = y / 10 * 10;
-                let choice = (format!("decade={decade}"), format!("{decade}s"));
-                if !home.decades.contains(&choice) {
-                    home.decades.push(choice)
-                }
-            }
-        }
+        lib.update_home_sources(&mut home);
         Ok(home)
     }
     pub async fn album_keys_where(&self, section: &str, filter: &str) -> Result<Vec<String>> {
@@ -224,6 +187,48 @@ impl Index {
     }
 }
 impl Library {
+    pub fn update_home_sources(&self, home: &mut Home) {
+        home.rows.retain(|row| !external(&row.id));
+        home.decades = self.plex_home_cache.lock().unwrap().as_ref().map(|h| h.decades.clone()).unwrap_or_default();
+        let index = self.index();
+        for source in &self.sources {
+            let id = source.id();
+            let items = index
+                .albums
+                .iter()
+                .filter(|a| a.rating_key.starts_with(&id))
+                .take(12)
+                .map(|a| HubItem {
+                    rating_key: a.rating_key.clone(),
+                    title: a.title.clone(),
+                    subtitle: a.artist.clone(),
+                    thumb: a.thumb.clone(),
+                    key: String::new(),
+                    format: index.format(&a.rating_key),
+                })
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                home.rows.push(HubRow { id, title: source.name(), kind: "album".into(), items });
+            }
+        }
+        home.server = if self.plex {
+            "Plex + sources".into()
+        } else if self.sources.len() == 1 {
+            if matches!(self.sources[0], Provider::Local { .. }) { "Local".into() } else { "Jellyfin".into() }
+        } else {
+            "All sources".into()
+        };
+        home.section_title = "Music".into();
+        for album in &index.albums {
+            if let Ok(y) = album.year.parse::<u32>() {
+                let decade = y / 10 * 10;
+                let choice = (format!("decade={decade}"), format!("{decade}s"));
+                if !home.decades.contains(&choice) {
+                    home.decades.push(choice)
+                }
+            }
+        }
+    }
     pub fn tracks(&self, key: &str) -> Result<Vec<Track>> {
         self.index().tracks(key)
     }
@@ -248,11 +253,11 @@ impl Library {
             start_ms: 0,
         })
     }
-    pub fn download(&self, part: &str) -> Result<reqwest::RequestBuilder> {
+    pub fn download(&self, part: &str) -> Result<(reqwest::RequestBuilder, Arc<crate_audio::audio::source::JellyfinAuth>)> {
         let key = part.split('.').next().unwrap_or_default();
         let (_, item) = raw(key)?;
         let s = self.server(key)?;
-        s.request(Method::GET, &format!("/Audio/{item}/stream?static=true"))
+        Ok((s.request(Method::GET, &format!("/Audio/{item}/stream?static=true"))?, s.auth.clone()))
     }
     pub async fn art(&self, key: &str) -> Result<Vec<u8>> {
         if local_key(key) {

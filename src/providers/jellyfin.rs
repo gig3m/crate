@@ -14,8 +14,6 @@ pub struct Server {
     pub(super) auth: Arc<crate_audio::audio::source::JellyfinAuth>,
     #[serde(skip)]
     remote: Arc<AtomicBool>,
-    #[serde(skip)]
-    rejected: Arc<AtomicBool>,
 }
 fn http() -> Http {
     Http::builder()
@@ -71,12 +69,11 @@ impl Server {
             user: id(&v["User"]["Id"])?,
             token,
             remote: Default::default(),
-            rejected: Default::default(),
             auth: Default::default(),
         })
     }
     pub(super) fn header(&self) -> Result<String> {
-        ensure!(!self.rejected.load(Ordering::Acquire), "Sign in to Jellyfin again");
+        ensure!(!self.auth.rejected(), "Sign in to Jellyfin again");
         self.auth.header().context("Jellyfin is offline")
     }
     pub(super) fn request(&self, m: Method, path: &str) -> Result<RequestBuilder> {
@@ -92,8 +89,7 @@ impl Server {
         }
         let res = r.send().await?;
         if matches!(res.status().as_u16(), 401 | 403) && (res.status().as_u16() == 401 || path.starts_with("/Items?")) {
-            self.rejected.store(true, Ordering::Release);
-            self.auth.set(None);
+            self.auth.reject();
             anyhow::bail!("Jellyfin rejected this session. Sign in again");
         }
         let res = res.error_for_status()?;
@@ -101,18 +97,49 @@ impl Server {
         Ok(res)
     }
     pub(super) fn offline(&self) -> bool {
-        !self.rejected.load(Ordering::Acquire) && self.auth.header().is_none()
+        !self.auth.rejected() && self.auth.header().is_none()
     }
     pub(super) fn remote(&self) -> bool {
         self.auth.header().is_none() || self.remote.load(Ordering::Acquire)
     }
     async fn identity(&self) -> Result<Value> {
-        let response = http().get(format!("{}/System/Info/Public", self.base)).send().await?.error_for_status()?;
+        let response = http()
+            .get(format!("{}/System/Info/Public", self.base))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?;
         ensure!(response.status().is_success(), "Invalid Jellyfin identity response");
         Ok(response.json().await?)
     }
     pub(super) async fn verify(&self) -> Result<()> {
-        ensure!(!self.rejected.load(Ordering::Acquire), "Sign in to Jellyfin again");
+        // Let interrupted direct streams recover inside their range retry
+        // window. Retry public probes on network or server errors, never a
+        // rejected login, changed identity, or insecure remote endpoint.
+        let started = std::time::Instant::now();
+        let connected = self.auth.header().is_some();
+        let mut result = self.verify_once().await;
+        if connected {
+            for ms in [750, 1500, 3000] {
+                let transient = result.as_ref().is_err_and(|error| {
+                    crate::plex::unreachable(error)
+                        || error
+                            .downcast_ref::<reqwest::Error>()
+                            .and_then(reqwest::Error::status)
+                            .is_some_and(|status| status.is_server_error())
+                });
+                if !transient || started.elapsed() + std::time::Duration::from_millis(ms) > std::time::Duration::from_secs(8) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                result = self.verify_once().await;
+            }
+        }
+        result
+    }
+
+    async fn verify_once(&self) -> Result<()> {
+        ensure!(!self.auth.rejected(), "Sign in to Jellyfin again");
         let remote = !crate::account::resolves_private(&self.base).await;
         if remote && !self.base.starts_with("https://") {
             self.auth.set(None);
@@ -125,7 +152,7 @@ impl Server {
                 return Err(e);
             }
         };
-        let ok = !self.rejected.load(Ordering::Acquire) && info["Id"].as_str() == Some(&self.server);
+        let ok = !self.auth.rejected() && info["Id"].as_str() == Some(&self.server);
         self.remote.store(remote, Ordering::Release);
         self.auth.set(ok.then(|| format!(r#"{}, Token="{}""#, auth(&self.device), self.token)));
         ensure!(ok, "Unexpected Jellyfin server");
@@ -232,6 +259,7 @@ pub(super) fn entry(source: &str, v: &Value) -> Result<Entry> {
         stamp: 0,
         root: None,
         mount: None,
+        registration: None,
         album_favorite: None,
         added_at: v["DateCreated"]
             .as_str()

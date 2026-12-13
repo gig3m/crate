@@ -18,7 +18,16 @@ use symphonia::core::io::MediaSource;
 
 /// Cached tracks can be queued before the server identity check completes.
 #[derive(Default)]
-pub struct JellyfinAuth(std::sync::RwLock<Option<Option<String>>>);
+pub struct JellyfinAuth(std::sync::RwLock<Session>);
+
+#[derive(Default)]
+enum Session {
+    #[default]
+    Pending,
+    Offline,
+    Ready(String),
+    Rejected,
+}
 
 impl std::fmt::Debug for JellyfinAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,18 +37,36 @@ impl std::fmt::Debug for JellyfinAuth {
 
 impl JellyfinAuth {
     pub fn set(&self, header: Option<String>) {
-        *self.0.write().unwrap() = Some(header);
+        let mut state = self.0.write().unwrap();
+        // A concurrent identity probe cannot revive a revoked session.
+        if !matches!(*state, Session::Rejected) {
+            *state = header.map_or(Session::Offline, Session::Ready);
+        }
+    }
+
+    pub fn reject(&self) {
+        *self.0.write().unwrap() = Session::Rejected;
+    }
+
+    pub fn rejected(&self) -> bool {
+        matches!(*self.0.read().unwrap(), Session::Rejected)
     }
 
     pub fn header(&self) -> Option<String> {
-        self.0.read().unwrap().clone().flatten()
+        match &*self.0.read().unwrap() {
+            Session::Ready(value) => Some(value.clone()),
+            _ => None,
+        }
     }
 
     fn wait(&self, stop: &AtomicBool) -> anyhow::Result<String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-            if let Some(header) = self.0.read().unwrap().clone() {
-                return header.ok_or_else(|| anyhow::anyhow!("Jellyfin is offline"));
+            match &*self.0.read().unwrap() {
+                Session::Ready(value) => return Ok(value.clone()),
+                Session::Pending => {}
+                Session::Offline => anyhow::bail!("Jellyfin is offline"),
+                Session::Rejected => anyhow::bail!("Sign in to Jellyfin again in Music sources"),
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -198,9 +225,9 @@ impl Source {
             // the start, which is fine since every seek reopens the source.
             Source::Http { url, token, cache, prepare: None, jellyfin, .. } => {
                 let input = if let Some(auth) = jellyfin {
-                    Progressive::start(url, &auth.wait(&stop)?, "jellyfin", cache, stop)?
+                    Progressive::start(url, &auth.wait(&stop)?, "jellyfin", cache, stop, Some(auth.clone()))?
                 } else {
-                    Progressive::start(url, token, CLIENT, cache, stop)?
+                    Progressive::start(url, token, CLIENT, cache, stop, None)?
                 };
                 Ok(Box::new(input))
             }
@@ -235,7 +262,7 @@ impl Source {
                 }
                 let base = prepare.split("/music/").next().unwrap_or_default();
                 let stop_url = format!("{base}/video/:/transcode/universal/stop?session={session}");
-                match Progressive::start(&url.replace("{session}", &session), token, TRANSCODE_CLIENT, cache, stop) {
+                match Progressive::start(&url.replace("{session}", &session), token, TRANSCODE_CLIENT, cache, stop, None) {
                     Ok(p) => Ok(Box::new(Transcode { p, stop_url, token: token.clone() })),
                     Err(e) => {
                         stop_transcode(stop_url, token.clone());
@@ -416,7 +443,7 @@ fn open_cached(path: &std::path::Path) -> std::io::Result<Option<File>> {
 }
 
 impl Progressive {
-    fn start(url: &str, token: &str, client: &str, cache: &std::path::Path, stop: Arc<AtomicBool>) -> anyhow::Result<Self> {
+    fn start(url: &str, token: &str, client: &str, cache: &std::path::Path, stop: Arc<AtomicBool>, auth: Option<Arc<JellyfinAuth>>) -> anyhow::Result<Self> {
         // One temp file per attempt: overlapping downloads of the same track
         // (seek, restart) never share or truncate each other's file.
         // Request first, so a 404 or auth failure surfaces as itself.
@@ -429,7 +456,12 @@ impl Progressive {
             }
         }
         anyhow::ensure!(client != "jellyfin" || !token.is_empty(), "Jellyfin is offline");
-        let mut resp = authorized(http.get(url), token, client).send()?.error_for_status()?;
+        let response = authorized(http.get(url), token, client).send()?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && let Some(session) = &auth {
+            session.reject();
+            anyhow::bail!("Sign in to Jellyfin again in Music sources");
+        }
+        let mut resp = response.error_for_status()?;
         anyhow::ensure!(resp.status() == reqwest::StatusCode::OK, "unexpected audio response: {}", resp.status());
         anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
         let (url, token, client) = (url.to_string(), token.to_string(), client.to_string());
@@ -487,6 +519,16 @@ impl Progressive {
                                 if cancel2.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
                                     anyhow::bail!("cancelled");
                                 }
+                                if let Some(session) = &auth {
+                                    if session.rejected() {
+                                        break;
+                                    }
+                                    // Wait for a new successful identity check. Never send the
+                                    // captured token while the endpoint is unverified.
+                                    if session.header().is_none() {
+                                        continue;
+                                    }
+                                }
                                 let r = authorized(http.get(&url), &token, &client)
                                     .header("Range", format!("bytes={got}-"))
                                     .header("If-Range", validator.as_str())
@@ -508,6 +550,12 @@ impl Progressive {
                                     // 200 to an If-Range: the file changed; don't splice.
                                     Ok(r) if r.status() == reqwest::StatusCode::OK => {
                                         eprintln!("[download] resume at {got}: the server sent the whole file (changed, or no ranges)");
+                                        break;
+                                    }
+                                    Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                                        if let Some(session) = &auth {
+                                            session.reject();
+                                        }
                                         break;
                                     }
                                     Ok(r) => eprintln!("[download] resume at {got}: {}", r.status()),

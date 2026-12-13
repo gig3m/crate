@@ -34,6 +34,26 @@ pub(crate) enum View {
     Soon(&'static str),
 }
 
+impl View {
+    pub(crate) fn refresh_local(&mut self, albums: &[Album], index: &crate::providers::Index) {
+        match self {
+            View::Album { ix, tracks } => {
+                let key = &albums[*ix].rating_key;
+                if crate::providers::local_key(key) {
+                    *tracks = index.tracks(key).ok();
+                }
+            }
+            View::Artist { key, info, .. } if crate::providers::local_key(key) => {
+                match index.artist(key) {
+                    Ok(updated) => *info = Some(updated),
+                    Err(_) => *self = View::Library,
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     back: Vec<View>,
@@ -132,6 +152,9 @@ impl Crate {
         if let View::Album { ix, .. } = &self.view
             && let Some(k) = self.album(*ix).map(|a| a.rating_key.clone())
         {
+            if crate::providers::local_key(&k) {
+                self.request_album_detail(k.clone(), cx);
+            }
             self.request_sonic_albums(k, cx);
         }
         match &self.view {
