@@ -705,3 +705,28 @@ fn an_unrelated_watch_event_keeps_warnings_and_skips_other_files() -> Result<()>
     assert_eq!(local::refresh(&lib, root, &id, None, Some(watch::Changes::file(first)))?.1, 0);
     Ok(())
 }
+
+#[test]
+fn nested_volume_cannot_confirm_the_root_drive_is_present() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let sub = root.join("nested");
+    std::fs::create_dir(&sub)?;
+    wav(&root.join("parent.wav"));
+    wav(&sub.join("child.wav"));
+    let id = Config::folder(root.to_str().unwrap())?.id();
+    let (mut items, _) = local::scan(root, &id, &Index::default(), None)?;
+    for entry in &mut items {
+        if entry.path.as_ref().unwrap().starts_with(&sub) {
+            entry.mount = Some(sub.clone());
+        }
+    }
+    let old = Index::build(items.clone());
+    assert!(local::root_tracks_overlap(&items, &old));
+    items.retain(|e| e.mount.is_some());
+    assert_eq!(items.len(), 1);
+    assert!(!local::root_tracks_overlap(&items, &old));
+    items[0].mount = None;
+    assert!(!local::root_tracks_overlap(&items, &old));
+    Ok(())
+}

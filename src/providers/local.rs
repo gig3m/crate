@@ -263,9 +263,12 @@ fn scan_inner(
     ensure!(identity == root_id()?, "Music drive changed during scan");
     ensure!(!reset || !items.is_empty(), "No readable music found in the replacement folder. Keeping the previous catalog");
     let mut seen: HashSet<_> = items.iter().map(|e| e.track.rating_key.clone()).collect();
+    // A nested volume can mount even when its parent drive is missing.
+    // Only a track on the root filesystem can vouch for other root tracks.
     let overlap = seen.iter().any(|k| old.entries.contains_key(k));
+    let root_overlap = root_tracks_overlap(&items, old);
     for e in previous.entries.values().filter(|e| e.track.rating_key.starts_with(id)) {
-        if !reset && e.root != Some(identity) && !overlap {
+        if !reset && e.root != Some(identity) && (!overlap || (e.mount.is_none() && !root_overlap)) {
             anyhow::bail!("Music drive unavailable or changed. Re-add this folder in Music sources to accept a new layout")
         }
         if e.path.as_ref().is_some_and(|p| !selected(p)) {
@@ -292,6 +295,12 @@ fn scan_inner(
     }
     unreadable.extend(damaged.keys().filter_map(|key| previous.entries.get(key)?.path.clone()));
     Ok((items, unreadable.into_iter().collect()))
+}
+
+pub(super) fn root_tracks_overlap(items: &[Entry], old: &Index) -> bool {
+    items.iter().any(|e| {
+        e.mount.is_none() && old.entries.get(&e.track.rating_key).is_some_and(|previous| previous.mount.is_none())
+    })
 }
 
 pub(super) fn cover(entry: &Entry) -> Result<Vec<u8>> {
