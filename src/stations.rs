@@ -162,6 +162,7 @@ impl Crate {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
             .px(px(PAD_X))
             .pt(px(4.0))
             .pb(px(40.0))

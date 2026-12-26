@@ -26,7 +26,7 @@ impl Crate {
     }
 
     /// Now Playing covers the lists (it isn't drawn in the compact layout).
-    fn overlay_shown(&self) -> bool {
+    pub(crate) fn overlay_shown(&self) -> bool {
         self.ui.now_playing && self.playback.now.is_some() && !self.ui.compact
     }
 
@@ -40,7 +40,7 @@ impl Crate {
                 if self.lib_list { row } else { row * self.cols.max(1) }
             }
             View::Album { .. } => {
-                let (Some(body), view) = (self.album_scroll.bounds_for_item(2), self.album_scroll.bounds()) else { return 0 };
+                let (Some(body), view) = (self.page_scroll.bounds_for_item(2), self.page_scroll.bounds()) else { return 0 };
                 let above: f32 = (view.top() - body.top()).into();
                 // The first row whose top is on screen.
                 let headers = self.album_tracks().map(|t| crate::album::disc_headers(&t)).unwrap_or_default();
@@ -78,20 +78,20 @@ impl Crate {
     /// Keep track row `i` inside the album view's viewport.
     fn reveal_track(&self, i: usize) {
         // Children of the album scroll: header, actions, body (table + aside).
-        let (Some(body), view) = (self.album_scroll.bounds_for_item(2), self.album_scroll.bounds()) else { return };
+        let (Some(body), view) = (self.page_scroll.bounds_for_item(2), self.page_scroll.bounds()) else { return };
         let headers = self.album_tracks().map(|t| crate::album::disc_headers(&t)).unwrap_or_default();
         let top = body.top() + px(track_y(&headers, i));
         let bottom = top + px(TRACK_ROW_H);
-        let mut off = self.album_scroll.offset();
+        let mut off = self.page_scroll.offset();
         let margin = px(12.0);
         if top < view.top() + margin {
             off.y += view.top() + margin - top;
         } else if bottom > view.bottom() - margin {
             off.y -= bottom - (view.bottom() - margin);
         }
-        let max = self.album_scroll.max_offset().y;
+        let max = self.page_scroll.max_offset().y;
         off.y = off.y.min(px(0.0)).max(-max);
-        self.album_scroll.set_offset(point(off.x, off.y));
+        self.page_scroll.set_offset(point(off.x, off.y));
     }
 
     /// Enter: open the album under the cursor, or play the track under it.

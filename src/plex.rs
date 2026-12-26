@@ -14,7 +14,7 @@ pub use library::{AlbumDetail, ArtistInfo, HistoryItem, SearchHit, TrackDetail};
 pub use playlists::{Playlist, PlaylistDetail};
 pub(crate) use library_sync::{AlbumResult, LibraryCache};
 pub(crate) use runtime::{Channels, start};
-pub use runtime::{ArtRequest, ArtResult, ArtistRequest, SearchRequest, TracksRequest};
+pub use runtime::{ArtJob, ArtRequest, ArtResult, ArtistRequest, SearchRequest, TracksRequest};
 
 use serde::{Deserialize, Serialize};
 

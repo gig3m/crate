@@ -290,7 +290,9 @@ fn retry_connection(cx: &mut Context<Crate>) {
                 this.pump_offline(cx);
                 this.reload_library();
                 this.load_home(cx);
-                for thumb in std::mem::take(&mut this.requested) {
+                let pending = this.art.take_pending();
+                this.request_queue_art();
+                for thumb in pending {
                     this.request_thumb(&thumb);
                 }
                 this.say("Plex reconnected");

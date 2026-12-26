@@ -14,6 +14,9 @@ use crate::{
     plex_call, queue, reporting, theme,
 };
 
+/// The full Now Playing queue panel also bounds cover prefetch.
+pub(crate) const UP_NEXT: usize = 9;
+
 pub(crate) struct Now {
     /// What started playback: an album title or station name.
     pub(crate) context: String,
@@ -62,6 +65,11 @@ pub(crate) struct Now {
 }
 
 impl Now {
+    fn cover_window(&self) -> &[Track] {
+        let remaining = &self.tracks[self.idx..];
+        &remaining[..remaining.len().min(1 + UP_NEXT)]
+    }
+
     /// A queue brought back from the last session: paused, no engine yet.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restored(
@@ -117,6 +125,20 @@ impl Now {
 }
 
 impl Crate {
+    /// Keep the current track first, even when restoring halfway through
+    /// a long queue. The queue and mix lists request other rows on sight.
+    pub(crate) fn request_queue_art(&self) {
+        let Some(now) = &self.playback.now else { return };
+        let tracks = now.cover_window();
+        self.art.prefetch(tracks, |request| {
+            let _ = self.art_tx.send(crate::plex::ArtJob::Load(request));
+        });
+        let thumbs = tracks.iter().map(|t| &t.thumb).filter(|k| !k.is_empty() && !self.art.contains_key(k)).cloned().collect::<Vec<_>>();
+        if !thumbs.is_empty() {
+            let _ = self.art_tx.send(crate::plex::ArtJob::Prioritize(thumbs));
+        }
+    }
+
     /// Play `track_key` in the context of its album.
     pub(crate) fn play_track_in_album(&mut self, album_key: &str, track_key: String, cx: &mut Context<Self>) {
         let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
@@ -195,24 +217,17 @@ impl Crate {
         if self.playback.shuffle {
             crate::shuffle(&mut tracks[start + 1..]);
         }
-        for t in &tracks {
-            self.request_thumb(&t.thumb.clone());
-        }
+        // Wait only for the tracks about to play. Earlier ones fill in behind.
+        let missing = self.missing_gains(&tracks[start..(start + 50).min(tracks.len())], 0);
         self.playback.now = Some(Now::new(context, context_key, tracks, start, orig_order, self.playback.queue_seq));
-        // With leveling on, the first track needs its gain before it starts
-        // (bounded: Plex answers in tens of ms on a LAN; give up after 1.5 s).
-        let tracks = self.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
-        // Wait only if the tracks about to play are missing gains; earlier ones fill in behind.
-        let mut missing = self.missing_gains(&tracks[start.min(tracks.len())..(start + 50).min(tracks.len())], 0);
+        self.request_queue_art();
         if missing.is_empty() {
             self.play_from(start, 0, cx);
             if self.leveling != theme::Leveling::Off {
-                self.fill_gains(&tracks, start, cx);
+                self.fill_queue_gains(start, cx);
             }
             return;
         }
-        // Wait only for the first batch (the tracks about to play); the rest fill in behind.
-        missing.truncate(50);
         let seq = self.playback.queue_seq;
         // The old queue's audio stops now, not when the new one starts, and its
         // poll loop ends so its events can't land on the new queue.
@@ -238,10 +253,10 @@ impl Crate {
                 // Either way, while it's the current queue: load the rest and retune
                 // the engine's unopened tracks (it may have been started by Play).
                 if let Some(n) = this.playback.now.as_ref().filter(|n| n.queue_id == seq) {
-                    let (rest, idx) = (n.tracks.clone(), n.idx);
+                    let idx = n.idx;
                     // Apply the gains just received now, not after the rest load.
                     this.sync_upcoming();
-                    this.fill_gains(&rest, idx, cx);
+                    this.fill_queue_gains(idx, cx);
                 }
             })
             .ok();
@@ -265,10 +280,15 @@ impl Crate {
             .collect()
     }
 
-    /// Fetch loudness for `tracks` in the background, then re-hand the engine
-    /// its unopened tracks with their gains (the playing one keeps its gain).
-    pub(crate) fn fill_gains(&mut self, tracks: &[Track], from: usize, cx: &mut Context<Self>) {
-        let missing = self.missing_gains(tracks, from);
+    /// Collect only missing keys, without copying the whole queue.
+    pub(crate) fn fill_queue_gains(&mut self, from: usize, cx: &mut Context<Self>) {
+        let Some(now) = &self.playback.now else { return };
+        self.fetch_gains(self.missing_gains(&now.tracks, from), cx);
+    }
+
+    /// Fetch loudness in the background, then re-hand the engine its
+    /// unopened tracks with their gains (the playing one keeps its gain).
+    fn fetch_gains(&mut self, missing: Vec<String>, cx: &mut Context<Self>) {
         if missing.is_empty() {
             self.sync_upcoming();
             return;
@@ -367,6 +387,7 @@ impl Crate {
                 if ms > 0 {
                     let _ = self.mpris.send(MprisUpdate::Seeked(ms));
                 }
+                self.request_queue_art();
             }
             Err(e) => self.status = format!("Audio error: {e:#}").into(),
         }
@@ -518,8 +539,13 @@ impl Crate {
     /// Returns false once playback is over.
     fn poll_engine(&mut self, cx: &mut Context<Self>) -> bool {
         let (Some(engine), Some(now)) = (self.playback.engine.as_ref(), self.playback.now.as_mut()) else { return false };
+        // A paused engine can still lose its output, advance its clock as it
+        // settles or deliver metadata. Only a quiet poll can skip the redraw.
+        let before = (now.idx, now.elapsed_ms, now.graph_rate);
+        let mut redraw = !now.paused;
         let mut failed = false;
         while let Ok(ev) = engine.events.try_recv() {
+            redraw = true;
             match ev {
                 AudioEvent::TrackStarted { index, label, source_rate, bits, at_us, gain, .. } => {
                     // The engine's queue must match ours, or the UI shows the wrong track.
@@ -599,6 +625,7 @@ impl Crate {
         let art = Self::art_path(&cur.album_key);
         let new_art = !art.exists() && self.art.get(&cur.thumb).is_some_and(|img| std::fs::write(&art, img.bytes()).is_ok());
         let announced = now.sent_idx != Some(now.idx);
+        redraw |= announced || new_art || before != (now.idx, now.elapsed_ms, now.graph_rate);
         if announced {
             // Queue edits can put a different song at a previously played index.
             now.announcement += 1;
@@ -621,6 +648,7 @@ impl Crate {
         // A detail fetch that failed gets one retry each time the track is
         // announced (it starts), not on every poll.
         if announced {
+            self.request_queue_art();
             self.detail_failed.remove(&rk);
             self.save_resume();
             // Past the stop point. If the engine had already opened the next
@@ -678,7 +706,6 @@ impl Crate {
                                 cx.notify();
                                 return;
                             }
-                            let thumbs: Vec<String> = more.iter().map(|t| t.thumb.clone()).collect();
                             now.tracks.extend(more.iter().cloned());
                             now.orig_order.extend(more.iter().map(|t| t.rating_key.clone()));
                             // Gapless: hand them to the running engine (unless it already finished,
@@ -693,11 +720,9 @@ impl Crate {
                             {
                                 n.engine_end = n.tracks.len();
                                 // Appended at unity if their loudness isn't known yet; retune once it is.
-                                this.fill_gains(&more, 0, cx);
+                                this.fetch_gains(this.missing_gains(&more, 0), cx);
                             }
-                            for th in thumbs {
-                                this.request_thumb(&th);
-                            }
+                            this.request_queue_art();
                             // The engine already ran out while we fetched: continue now.
                             if let Some(n) = this.playback.now.as_ref()
                                 && n.finished
@@ -717,6 +742,7 @@ impl Crate {
                             if now.finished && !now.stopped {
                                 this.repeat_on_finish(cx);
                             }
+                            cx.notify();
                         }
                         Err(_) => {}
                     }
@@ -741,7 +767,9 @@ impl Crate {
         if now.finished {
             let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: true });
         }
-        cx.notify();
+        if redraw {
+            cx.notify();
+        }
         let keep = !failed && !now.finished;
         if failed && !now.finished {
             let _ = self.mpris.send(MprisUpdate::Status { playing: false, stopped: false });
@@ -804,6 +832,20 @@ mod transcode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_window_tracks_seeks_reordering_and_the_end_of_the_queue() {
+        let tracks = (0..500).map(|i| Track { thumb: i.to_string(), ..Default::default() }).collect();
+        let mut now = Now::restored(String::new(), None, tracks, 250, 0, None, vec![], 1);
+        let covers = |n: &Now| n.cover_window().iter().map(|t| t.thumb.clone()).collect::<Vec<_>>();
+        assert_eq!(covers(&now), (250..260).map(|i| i.to_string()).collect::<Vec<_>>());
+        now.idx += 1;
+        now.tracks.swap(252, 490);
+        assert_eq!(&covers(&now)[..2], ["251", "490"]);
+        assert_eq!(covers(&now).last().unwrap(), "260");
+        now.idx = 499;
+        assert_eq!(covers(&now), ["499"]);
+    }
 
     #[test]
     fn retry_avoids_eof_and_preserves_unknown_lengths() {

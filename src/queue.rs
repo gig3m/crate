@@ -191,15 +191,13 @@ impl Crate {
                 return false;
             }
             self.playback.stop_after = stop;
-            match started {
-                None => return true,
-                Some(s) if self.hand_over(s) => return true,
-                Some(_) => {
-                    self.playback.stop_after = stop_before;
-                    if let Some(now) = self.playback.now.as_mut() {
-                        (now.tracks, now.orig_order, now.engine_end) = before;
-                    }
-                }
+            if started.is_none_or(|s| self.hand_over(s)) {
+                self.request_queue_art();
+                return true;
+            }
+            self.playback.stop_after = stop_before;
+            if let Some(now) = self.playback.now.as_mut() {
+                (now.tracks, now.orig_order, now.engine_end) = before;
             }
         }
         false
@@ -329,9 +327,6 @@ impl Crate {
             let st = self.playback.now.as_ref().map(|n| (n.idx, n.tracks.len(), n.finished, n.stopped, n.engine_end));
             eprintln!("[crate] enqueue {n} next={next} now={st:?} engine={} closed={}", self.playback.engine.is_some(), self.playback.engine.as_ref().is_some_and(|e| e.is_closed()));
         }
-        for t in &tracks {
-            self.request_thumb(&t.thumb.clone());
-        }
         if self.playback.now.is_none() {
             self.start_queue(label, None, tracks, 0, cx);
             return;
@@ -389,13 +384,15 @@ impl Crate {
             return;
         };
         self.status = format!("{} {label}", if next { "Playing next:" } else { "Added to queue:" }).into();
+        self.request_queue_art();
         // The queue already ran out (not stopped): carry on with the new tracks.
         if let Some(now) = self.playback.now.as_ref()
             && now.finished
             && !now.stopped
             && !self.playback.stop_after.is_some_and(|s| now.engine_end > s)
         {
-            let (all, qid) = (now.tracks.clone(), now.queue_id);
+            let qid = now.queue_id;
+            let all = &now.tracks;
             let missing: Vec<String> = self.missing_gains(&all[at.min(all.len())..(at + 50).min(all.len())], 0);
             if missing.is_empty() {
                 self.play_from(at, 0, cx);
@@ -422,9 +419,8 @@ impl Crate {
                         }
                         // Either way, while it's the current queue: retune and load the rest.
                         if current {
-                            let all = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
                             this.sync_upcoming();
-                            this.fill_gains(&all, at, cx);
+                            this.fill_queue_gains(at, cx);
                         }
                     })
                     .ok();
@@ -433,8 +429,7 @@ impl Crate {
             }
         } else if self.leveling != crate::theme::Leveling::Off {
             // Loudness for the new tracks, then retune the engine's upcoming ones.
-            let all = self.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
-            self.fill_gains(&all, at, cx);
+            self.fill_queue_gains(at, cx);
         }
         cx.notify();
     }
@@ -534,6 +529,7 @@ impl Crate {
                 n.tracks.extend(before);
             }
         }
+        self.request_queue_art();
         let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         cx.notify();
     }

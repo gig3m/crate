@@ -277,6 +277,8 @@ impl Library {
         CREATE TABLE IF NOT EXISTS albums(source TEXT PRIMARY KEY,listing BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS rating(id TEXT PRIMARY KEY,value REAL);
         CREATE TABLE IF NOT EXISTS history(id TEXT,played INTEGER);
+        CREATE INDEX IF NOT EXISTS history_by_track ON history(id,played);
+        CREATE INDEX IF NOT EXISTS history_by_date ON history(played DESC);
         CREATE TABLE IF NOT EXISTS lists(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT,list INTEGER REFERENCES lists ON DELETE CASCADE,pos INTEGER,track TEXT);")?;
         let lib = Arc::new(Self {

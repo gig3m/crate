@@ -20,6 +20,27 @@ fn client(lib: Arc<Library>) -> Client {
     c.sources = Some(lib);
     c
 }
+
+#[test]
+fn existing_history_is_indexed_without_losing_repeated_plays() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE history(id TEXT,played INTEGER);
+        INSERT INTO history VALUES('a',1),('b',3),('a',2),('a',2);")?;
+    let lib = Library::new(Config { sources: vec![] }, false, db)?;
+    let db = lib.db.lock().unwrap();
+    let plays: (usize, i64) = db.query_row("SELECT count(*),max(played) FROM history WHERE id='a'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(plays, (3, 2));
+    for (query, index) in [
+        ("SELECT count(*),max(played) FROM history WHERE id='a'", "history_by_track"),
+        ("SELECT id,played FROM history ORDER BY played DESC LIMIT 200", "history_by_date"),
+    ] {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+        let plan = stmt.query_map([], |row| row.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn local_catalog_survives_restart_and_preserves_list_occurrences() -> Result<()> {
     let dir = tempfile::tempdir()?;

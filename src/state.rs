@@ -93,6 +93,7 @@ pub(crate) struct UiState {
     pub(crate) compact: bool,
     /// Full-window Now Playing, and its panel tab (queue / signal / info).
     pub(crate) now_playing: bool,
+    pub(crate) full_player_visible: bool,
     pub(crate) np_tab: usize,
     /// Compact layout: showing the Playing tab (vs. a page).
     pub(crate) compact_playing: bool,
@@ -113,6 +114,7 @@ impl UiState {
             pal_scope: 0,
             cursor: None,
             compact: false,
+            full_player_visible: false,
             now_playing: std::env::var_os("CRATE_NOW_PLAYING").is_some(),
             compact_playing: true,
             raise_requested: false,

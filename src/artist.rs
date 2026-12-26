@@ -432,7 +432,7 @@ impl Crate {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&self.album_scroll)
+            .track_scroll(&self.page_scroll)
             .flex()
             .flex_col()
             .child(header)

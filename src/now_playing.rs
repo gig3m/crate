@@ -415,7 +415,7 @@ impl Crate {
                     .iter()
                     .enumerate()
                     .skip(n.idx + 1)
-                    .take(9)
+                    .take(crate::playback::UP_NEXT)
                     .map(|(i, q)| {
                         let art = self.cover_or_mark(&q.thumb, "", 40.0, 4.0);
                         // Stars show when rated, else on hover (the panel is narrow).

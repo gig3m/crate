@@ -2,6 +2,8 @@
 //! decodes and atlas entries as the user scrolls through the library.
 use gpui::{App, Image, Window};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use crate::plex::{ArtRequest, Track};
+use tokio::sync::oneshot;
 
 // A 368px cover is about 529 KiB decoded. Leave room for several screens.
 // Trim in batches so scrolling doesn't sort the working set on every frame.
@@ -11,6 +13,9 @@ const KEEP: usize = 128;
 #[derive(Default)]
 pub(crate) struct Covers {
     encoded: HashMap<String, Arc<Image>>,
+    // Rows request covers while borrowing tracks from the queue or mix.
+    pending: RefCell<HashMap<String, oneshot::Receiver<()>>>,
+    prefetch: RefCell<HashMap<String, oneshot::Receiver<()>>>,
     // GPUI hashes the bytes, so two Plex paths can share a decoded image.
     recent: RefCell<HashMap<u64, (u64, Arc<Image>)>>,
     frame: u64,
@@ -25,7 +30,42 @@ impl Covers {
         self.encoded.contains_key(thumb)
     }
 
+    pub(crate) fn request(&self, thumb: &str) -> Option<ArtRequest> {
+        if thumb.is_empty() || self.contains_key(thumb) || self.pending.borrow().contains_key(thumb) {
+            return None;
+        }
+        // Promote a prefetch in place when a visible row needs it. A skip
+        // can then cancel the other speculative requests without losing it.
+        if let Some(demand) = self.prefetch.borrow_mut().remove(thumb) {
+            self.pending.borrow_mut().insert(thumb.to_owned(), demand);
+            return None;
+        }
+        Some(new_request(&mut self.pending.borrow_mut(), thumb))
+    }
+
+    pub(crate) fn prefetch(&self, tracks: &[Track], mut send: impl FnMut(ArtRequest)) {
+        let mut window = self.prefetch.borrow_mut();
+        window.retain(|key, _| tracks.iter().any(|t| &t.thumb == key));
+        for track in tracks {
+            let thumb = &track.thumb;
+            if !thumb.is_empty() && !self.contains_key(thumb) && !window.contains_key(thumb) && !self.pending.borrow().contains_key(thumb) {
+                send(new_request(&mut window, thumb));
+            }
+        }
+    }
+
+    pub(crate) fn end_request(&mut self, thumb: &str) {
+        self.pending.get_mut().remove(thumb);
+        self.prefetch.get_mut().remove(thumb);
+    }
+
+    pub(crate) fn take_pending(&mut self) -> impl Iterator<Item = String> + use<> {
+        self.prefetch.get_mut().clear();
+        std::mem::take(self.pending.get_mut()).into_keys()
+    }
+
     pub(crate) fn insert(&mut self, thumb: String, image: Arc<Image>) {
+        self.end_request(&thumb);
         self.encoded.insert(thumb, image);
     }
 
@@ -58,10 +98,41 @@ impl Covers {
     }
 }
 
+fn new_request(pending: &mut HashMap<String, oneshot::Receiver<()>>, thumb: &str) -> ArtRequest {
+    let (demand, owner) = oneshot::channel();
+    pending.insert(thumb.to_owned(), owner);
+    ArtRequest { thumb: thumb.to_owned(), demand, attempt: 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::ImageFormat;
+
+    #[test]
+    fn skips_cancel_obsolete_prefetch_but_retain_visible_rows_and_shared_covers() {
+        let mut covers = Covers::default();
+        let mut sent = Vec::new();
+        let track = |key: usize| Track { thumb: key.to_string(), ..Default::default() };
+        covers.prefetch(&[track(0), track(1), track(1)], |r| sent.push(r));
+        assert_eq!(sent.len(), 2);
+        assert!(covers.request("1").is_none());
+        for position in 1..=100 {
+            let tracks: Vec<_> = (position * 10..position * 10 + 10).map(track).collect();
+            covers.prefetch(&tracks, |r| sent.push(r));
+        }
+        assert!(!sent[0].wanted());
+        assert!(sent[1].wanted());
+        assert_eq!(sent.iter().filter(|r| r.wanted()).count(), 11);
+        assert_eq!(sent[sent.len() - 10].thumb, "1000");
+        // Reconnect retries visible rows and rebuilds just the current window.
+        assert_eq!(covers.take_pending().collect::<Vec<_>>(), ["1"]);
+        assert!(sent.iter().all(|r| !r.wanted()));
+        let retry = covers.request("1").unwrap();
+        covers.insert("1".into(), Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![1])));
+        assert!(!retry.wanted());
+        assert!(covers.request("1").is_none());
+    }
 
     #[test]
     fn scrolling_retires_old_decodes_but_keeps_the_bytes_and_visible_covers() {

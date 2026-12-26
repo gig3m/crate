@@ -5,7 +5,7 @@
 
 use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
-use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::{Theme, mix}};
+use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::mix};
 
 /// Where a mix's tracks come from.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -207,10 +207,6 @@ impl Crate {
         }
         match res {
             Ok(tracks) if !tracks.is_empty() => {
-                for t in &tracks {
-                    self.request_thumb(&t.thumb);
-                }
-                let p = self.mixes.get_mut(id).expect("checked");
                 p.tracks = Some(tracks);
                 p.station = station;
             }
@@ -240,13 +236,13 @@ impl Crate {
 
     /// Tracks the page lists: the live queue while this mix plays (it grows
     /// as radio refills), else the page's batch.
-    fn mix_tracks(&self, id: &str) -> Vec<Track> {
+    fn mix_tracks(&self, id: &str) -> &[Track] {
         if self.playing_mix() == Some(id)
             && let Some(n) = self.playback.now.as_ref()
         {
-            return n.tracks.clone();
+            return &n.tracks;
         }
-        self.mixes.get(id).and_then(|p| p.tracks.clone()).unwrap_or_default()
+        self.mixes.get(id).and_then(|p| p.tracks.as_deref()).unwrap_or_default()
     }
 
     /// Play the mix from track `i`; radio mixes keep going from their station.
@@ -283,19 +279,45 @@ impl Crate {
         self.start_naming(crate::playlist_add::NameFor::Tracks(keys), title, window, cx);
     }
 
-    pub(crate) fn mix_view(&self, id: &str, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(p) = self.mixes.get(id) else { return div().into_any_element() };
-        let tracks = self.mix_tracks(id);
-        let playing_here = (self.playing_mix() == Some(id)).then(|| self.playback.now.as_ref().map(|n| n.idx)).flatten();
-        let radio = matches!(p.source, MixSource::Radio(_) | MixSource::Station(_));
+    pub(crate) fn mix_view(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // The first item contains the variable-height header and controls.
+        // Resize only the tail so radio refills keep the user's scroll anchor.
+        let count = 1 + self.mix_tracks(id).len();
+        let old = self.mix_scroll.item_count();
+        if count != old {
+            let keep = old.min(count);
+            self.mix_scroll.splice(keep..old, count - keep);
+        }
+        let id = id.to_owned();
+        let list = gpui::list(self.mix_scroll.clone(), cx.processor(move |this, item, _, cx| {
+            if item == 0 {
+                this.mix_header(&id, cx)
+            } else {
+                this.mix_row(&id, item - 1, cx)
+            }
+        }));
+        div().id("mix-page").size_full().child(list.size_full().pb(px(40.0))).into_any_element()
+    }
 
+    fn mix_header(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         // A 2x2 collage of the batch's covers (distinct albums first).
-        let mut covers: Vec<String> = Vec::new();
-        for tr in &tracks {
-            if covers.len() < 4 && !tr.thumb.is_empty() && !covers.contains(&tr.thumb) {
+        let mut covers = Vec::new();
+        for tr in self.mix_tracks(id) {
+            if !tr.thumb.is_empty() && !covers.contains(&tr.thumb) {
                 covers.push(tr.thumb.clone());
+                if covers.len() == 4 {
+                    break;
+                }
             }
         }
+        for thumb in &covers {
+            self.request_thumb(thumb);
+        }
+        let Some(p) = self.mixes.get(id) else { return div().into_any_element() };
+        let tracks = self.mix_tracks(id);
+        let playing_here = self.playing_mix() == Some(id);
+        let radio = matches!(p.source, MixSource::Radio(_) | MixSource::Station(_));
+        let t = &self.theme;
         while covers.len() < 4 {
             covers.push(format!("{}-{}", p.title, covers.len()));
         }
@@ -369,7 +391,7 @@ impl Crate {
                 .child(label)
         };
         let has = !tracks.is_empty();
-        let (id1, id2, id3, id4) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        let (id1, id2, id3) = (id.to_string(), id.to_string(), id.to_string());
         let save_title = p.title.clone();
         let actions = div()
             .px(px(PAD_X))
@@ -390,7 +412,7 @@ impl Crate {
                         .shadow_lg()
                         .cursor_pointer()
                         .hover(|d| d.opacity(0.9))
-                        .child(icons::icon(if playing_here.is_some() && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished) { "pause" } else { "play" }, 22.0, t.base))
+                        .child(icons::icon(if playing_here && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished) { "pause" } else { "play" }, 22.0, t.base))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.playing_mix() == Some(id1.as_str()) {
                                 this.playback.play_intent += 1;
@@ -404,79 +426,20 @@ impl Crate {
             .child(div().flex_1())
             .child(self.pin_pill(
                 "mix-pin",
-                crate::pins::Pin { kind: crate::pins::PinKind::Mix, key: id.to_string(), title: p.title.clone(), thumb: tracks.iter().map(|t| t.thumb.clone()).find(|t| !t.is_empty()).unwrap_or_default(), mix: Some(p.source.clone()), desc: p.desc.clone() },
+                crate::pins::Pin { kind: crate::pins::PinKind::Mix, key: id.to_string(), title: p.title.clone(), thumb: tracks.iter().find(|t| !t.thumb.is_empty()).map(|t| t.thumb.clone()).unwrap_or_default(), mix: Some(p.source.clone()), desc: p.desc.clone() },
                 t,
                 cx,
             ))
             .when(has, |d| {
                 d.child(pill("mix-save", "Save as playlist").on_click(cx.listener(move |this, _, window, cx| {
-                    let tracks = this.mix_tracks(&id2);
+                    let tracks = this.mix_tracks(&id2).to_vec();
                     this.save_tracks_as_playlist(&tracks, save_title.clone(), window, cx);
                 })))
             })
-            .when(playing_here.is_none() && (has || p.error.is_some()), |d| {
+            .when(!playing_here && (has || p.error.is_some()), |d| {
                 let label = if p.error.is_some() && !has { "Retry" } else if radio { "New batch" } else { "Rebuild" };
                 d.child(pill("mix-new", label).on_click(cx.listener(move |this, _, _, cx| this.load_mix(id3.clone(), cx))))
             });
-
-        let rows = tracks.iter().enumerate().map(|(i, tr)| {
-            let art = self.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
-            let playing = playing_here == Some(i);
-            let played = playing_here.is_some_and(|c| i < c);
-            let id = id4.clone();
-            div()
-                .id(("mix-track", i))
-                .h(px(52.0))
-                .w_full()
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(playing, |d| d.bg(rgb(t.raised)))
-                .when(played, |d| d.opacity(0.55))
-                .hover(|d| d.bg(rgb(t.raised)))
-                .child(
-                    div()
-                        .w(px(40.0))
-                        .font_family(MONO)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(13.0))
-                        .text_color(rgb(if playing { t.accent } else { t.muted }))
-                        .child(if playing { Self::now_marker(t.accent).into_any_element() } else { div().child((i + 1).to_string()).into_any_element() }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(div().flex_none().child(art))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(if playing { t.accent } else { t.text }))
-                                        .truncate()
-                                        .child(tr.title.clone()),
-                                )
-                                .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child(self.artist_link("ar", tr, cx))),
-                        ),
-                )
-                .child(div().w(px(220.0)).text_size(px(13.0)).text_color(rgb(t.text2)).flex().child(self.album_link("al", tr, cx)))
-                .child(self.track_stars(format!("mix-r-{i}"), tr, t, cx))
-                .child(div().w(px(64.0)).flex().justify_end().font_family(MONO).text_size(px(13.0)).text_color(rgb(t.muted)).child(fmt_ms(tr.duration_ms)))
-                .child(div().w(px(28.0)).flex().justify_center().child(self.playlist_menu_icon(("mix-add", i), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, cx)))
-                .on_click(cx.listener(move |this, _, _, cx| this.play_mix_from(&id, i, cx)))
-        });
 
         let head = div()
             .mx(px(PAD_X))
@@ -497,15 +460,71 @@ impl Crate {
             .child(div().w(px(64.0)).flex().justify_end().child("TIME"))
             .child(div().w(px(28.0)));
 
-        div()
-            .id("mix-page")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.album_scroll)
-            .child(header)
-            .child(actions)
-            .when(has, |d| d.child(head).child(div().px(px(PAD_X)).pt(px(6.0)).pb(px(40.0)).flex().flex_col().children(rows)))
-            .into_any_element()
+        div().w_full().child(header).child(actions).when(has, |d| d.child(head).pb(px(6.0))).into_any_element()
+    }
+
+    fn mix_row(&self, id: &str, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(tr) = self.mix_tracks(id).get(i) else { return div().into_any_element() };
+        self.request_thumb(&tr.thumb);
+        let playing_here = self.playback.now.as_ref().filter(|_| self.playing_mix() == Some(id)).map(|n| n.idx);
+        let t = &self.theme;
+        let art = self.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
+        let playing = playing_here == Some(i);
+        let played = playing_here.is_some_and(|c| i < c);
+        let id = id.to_owned();
+        let row = div()
+            .id(("mix-track", i))
+            .h(px(52.0))
+            .w_full()
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .when(playing, |d| d.bg(rgb(t.raised)))
+            .when(played, |d| d.opacity(0.55))
+            .hover(|d| d.bg(rgb(t.raised)))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .font_family(MONO)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(13.0))
+                    .text_color(rgb(if playing { t.accent } else { t.muted }))
+                    .child(if playing { Self::now_marker(t.accent).into_any_element() } else { div().child((i + 1).to_string()).into_any_element() }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(div().flex_none().child(art))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if playing { t.accent } else { t.text }))
+                                    .truncate()
+                                    .child(tr.title.clone()),
+                            )
+                            .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child(self.artist_link("ar", tr, cx))),
+                    ),
+            )
+            .child(div().w(px(220.0)).text_size(px(13.0)).text_color(rgb(t.text2)).flex().child(self.album_link("al", tr, cx)))
+            .child(self.track_stars(format!("mix-r-{i}"), tr, t, cx))
+            .child(div().w(px(64.0)).flex().justify_end().font_family(MONO).text_size(px(13.0)).text_color(rgb(t.muted)).child(fmt_ms(tr.duration_ms)))
+            .child(div().w(px(28.0)).flex().justify_center().child(self.playlist_menu_icon(("mix-add", i), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.play_mix_from(&id, i, cx)));
+        div().w_full().px(px(PAD_X)).child(row).into_any_element()
     }
 }
 

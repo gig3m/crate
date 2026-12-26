@@ -129,10 +129,6 @@ impl Viz {
         self.live_bars.clear();
     }
 
-    pub fn keep_live_bars(&mut self, ids: &[&str]) {
-        self.live_bars.retain(|(id, _)| ids.contains(id));
-    }
-
     /// Nothing left to fall: the live view shows silence.
     fn at_rest(&self) -> bool {
         // Only what the current style draws (and decays).

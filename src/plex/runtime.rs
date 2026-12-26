@@ -3,11 +3,25 @@ use super::{
     AlbumResult, ArtistInfo, Client, LibraryCache, SearchHit, Track,
     cache::{art_cache_path, write_atomic},
 };
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+
+pub enum ArtJob {
+    Load(ArtRequest),
+    Prioritize(Vec<String>),
+}
 
 pub struct ArtRequest {
     pub thumb: String,
+    // Dropping the UI receiver cancels obsolete work, including in-flight HTTP.
+    pub demand: oneshot::Sender<()>,
+    pub attempt: u8,
+}
+
+impl ArtRequest {
+    pub fn wanted(&self) -> bool {
+        !self.demand.is_closed()
+    }
 }
 
 pub struct TracksRequest {
@@ -35,13 +49,13 @@ pub struct ArtistRequest {
 }
 
 pub struct ArtResult {
-    pub thumb: String,
+    pub request: ArtRequest,
     pub bytes: Option<Vec<u8>>,
 }
 
 /// UI endpoints and the corresponding worker endpoints are created together.
 pub(crate) struct Channels {
-    pub(crate) art_tx: mpsc::UnboundedSender<ArtRequest>,
+    pub(crate) art_tx: mpsc::UnboundedSender<ArtJob>,
     pub(crate) art_rx: mpsc::UnboundedReceiver<ArtResult>,
     pub(crate) albums_rx: mpsc::UnboundedReceiver<AlbumResult>,
     pub(crate) tracks_tx: mpsc::UnboundedSender<TracksRequest>,
@@ -52,7 +66,7 @@ pub(crate) struct Channels {
 
 struct Workers {
     albums_tx: mpsc::UnboundedSender<AlbumResult>,
-    art_rx: mpsc::UnboundedReceiver<ArtRequest>,
+    art_rx: mpsc::UnboundedReceiver<ArtJob>,
     art_tx: mpsc::UnboundedSender<ArtResult>,
     tracks_rx: mpsc::UnboundedReceiver<TracksRequest>,
     search_rx: mpsc::UnboundedReceiver<SearchRequest>,
@@ -142,28 +156,181 @@ async fn run(client: Client, section: String, workers: Workers, library: Library
     }
 
     let limit = Arc::new(Semaphore::new(8));
-    while let Some(req) = art_rx.recv().await {
+    let mut waiting = VecDeque::new();
+    loop {
+        // Pick the next job only once a slot is free, so a skip can
+        // reprioritize even a cover already queued by the library.
+        let permit = limit.clone().acquire_owned().await.unwrap();
+        let Some(mut req) = next_art(&mut art_rx, &mut waiting).await else { break };
         let client = client.clone();
         let tx = art_tx.clone();
-        let permit = limit.clone().acquire_owned().await.unwrap();
         tokio::spawn(async move {
             let path = art_cache_path(&req.thumb);
-            let bytes = match tokio::fs::read(&path).await {
-                Ok(b) if !b.is_empty() => Ok(b),
-                _ => {
-                    let r = client.art(&req.thumb).await;
-                    if let Ok(b) = &r {
-                        let _ = write_atomic(&path, b);
-                    }
-                    r
-                }
-            };
+            let Some(bytes) = load_art(&mut req.demand, &req.thumb, &path, client.art(&req.thumb)).await else { return };
             if let Err(e) = &bytes {
                 eprintln!("[crate] art {}: {e:#}", req.thumb);
             }
-            let _ = tx.send(ArtResult { thumb: req.thumb, bytes: bytes.ok() });
+            let _ = tx.send(ArtResult { request: req, bytes: bytes.ok() });
             drop(permit);
         });
+    }
+}
+
+async fn next_art(rx: &mut mpsc::UnboundedReceiver<ArtJob>, waiting: &mut VecDeque<ArtRequest>) -> Option<ArtRequest> {
+    loop {
+        let first = if waiting.is_empty() { Some(rx.recv().await?) } else { None };
+        let mut priority = None;
+        for job in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match job {
+                ArtJob::Load(req) => waiting.push_back(req),
+                ArtJob::Prioritize(thumbs) => priority = Some(thumbs),
+            }
+        }
+        if let Some(thumbs) = priority {
+            waiting.retain(ArtRequest::wanted);
+            for thumb in thumbs.into_iter().rev() {
+                if let Some(idx) = waiting.iter().position(|r| r.thumb == thumb)
+                    && let Some(request) = waiting.remove(idx)
+                {
+                    waiting.push_front(request);
+                }
+            }
+        }
+        while let Some(req) = waiting.pop_front() {
+            if req.wanted() {
+                return Some(req);
+            }
+        }
+    }
+}
+
+// Reads and downloads run in parallel. Serialize the short publication step:
+// a canceled request and its replacement may share the same temporary path.
+async fn load_art(
+    demand: &mut oneshot::Sender<()>,
+    thumb: &str,
+    path: &std::path::Path,
+    fetch: impl Future<Output = anyhow::Result<Vec<u8>>>,
+) -> Option<anyhow::Result<Vec<u8>>> {
+    static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // Both fs::read and local cover extraction run blocking jobs. Dropping
+    // their futures would release our slot while the disk work continues.
+    let cached = tokio::fs::read(path).await;
+    if demand.is_closed() {
+        return None;
+    }
+    if let Ok(bytes) = cached && !bytes.is_empty() {
+        return Some(Ok(bytes));
+    }
+
+    let result = tokio::select! {
+        biased;
+        _ = demand.closed(), if !crate::providers::local_key(thumb) => return None,
+        result = fetch => result,
+    };
+    if let Ok(bytes) = &result {
+        let _guard = WRITE.lock().await;
+        if demand.is_closed() {
+            return None;
+        }
+        let _ = write_atomic(path, bytes);
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn playback_promotes_already_queued_covers_ahead_of_browsing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut waiting = VecDeque::new();
+        let mut owners = Vec::new();
+        for i in 0..100 {
+            let (demand, owner) = oneshot::channel();
+            owners.push(owner);
+            tx.send(ArtJob::Load(ArtRequest { thumb: i.to_string(), demand, attempt: 1 })).unwrap();
+        }
+        assert_eq!(next_art(&mut rx, &mut waiting).await.unwrap().thumb, "0");
+        tx.send(ArtJob::Prioritize(vec!["30".into()])).unwrap();
+        tx.send(ArtJob::Prioritize(vec!["99".into(), "80".into()])).unwrap();
+        for expected in ["99", "80", "1"] {
+            assert_eq!(next_art(&mut rx, &mut waiting).await.unwrap().thumb, expected);
+        }
+        drop(owners);
+        drop(tx);
+        assert!(next_art(&mut rx, &mut waiting).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn local_extraction_holds_its_slot_until_the_blocking_job_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.jpg");
+        let (mut demand, owner) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let (finish, wait) = oneshot::channel();
+        let fetch = async {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+                Ok(b"local".to_vec())
+            }).await.unwrap()
+        };
+        let load = load_art(&mut demand, "src-local", &path, fetch);
+        tokio::pin!(load);
+        tokio::select! {
+            _ = ready => {}
+            _ = &mut load => panic!("extraction returned before starting"),
+        }
+        drop(owner);
+        // Poll cancellation before allowing the disk read to complete.
+        tokio::select! {
+            biased;
+            _ = &mut load => panic!("released the slot while extraction was running"),
+            _ = std::future::ready(()) => {}
+        }
+        finish.send(()).unwrap();
+        assert!(load.await.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn skip_racing_a_completed_response_never_publishes_the_stale_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.jpg");
+        let (mut demand, owner) = oneshot::channel();
+        let result = load_art(&mut demand, "/remote", &path, async {
+            drop(owner);
+            Ok(b"stale".to_vec())
+        }).await;
+        assert!(result.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn skipped_download_releases_its_slot_and_cannot_overwrite_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        let (mut old, owner) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let (finish, wait) = oneshot::channel();
+        let old_path = path.clone();
+        let job = tokio::spawn(async move {
+            load_art(&mut old, "/remote", &old_path, async {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                Ok(b"stale".to_vec())
+            }).await
+        });
+        ready.await.unwrap();
+        drop(owner);
+        let (mut current, _owner) = oneshot::channel();
+        let bytes = load_art(&mut current, "/remote", &path, async { Ok(b"current".to_vec()) }).await.unwrap().unwrap();
+        assert_eq!(bytes, b"current");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), job).await.unwrap().unwrap().is_none());
+        assert!(finish.send(()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"current");
     }
 }
 

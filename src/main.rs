@@ -64,7 +64,7 @@ mod plex;
 mod theme;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -79,7 +79,7 @@ use tokio::sync::mpsc;
 
 use crate_audio::audio::{Item, Source};
 use mpris::{Transport, Update as MprisUpdate};
-use plex::{Album, ArtRequest, ArtistRequest, Track, TracksRequest};
+use plex::{Album, ArtJob, ArtistRequest, Track, TracksRequest};
 
 gpui::actions!(crate_app, [PlayPause, NextTrack, PrevTrack, SeekForward, SeekBack, Back, FocusSearch, ToggleNowPlaying, PaletteRadio, Rate1, Rate2, Rate3, Rate4, Rate5, GoHome, GoStations, ShowLyrics, ShowQueue, VolumeUp, VolumeDown, CursorNext, CursorPrev, ActivateCursor, MarkCursor, RadioFromSelection]);
 
@@ -120,6 +120,7 @@ struct Crate {
     /// A playlist create/add is in flight (one at a time).
     playlist_busy: bool,
     playlist_scroll: UniformListScrollHandle,
+    mix_scroll: gpui::ListState,
     /// The AutoEQ profile in use (headphone, gains), the open picker, and
     /// the fetched index.
     eq_autoeq: Option<(String, [f32; 10])>,
@@ -146,8 +147,7 @@ struct Crate {
     /// A playlist's Delete clicked once (key, when): a second click deletes.
     playlist_delete_armed: Option<(String, Instant)>,
     art: covers::Covers,
-    requested: HashSet<String>,
-    art_tx: mpsc::UnboundedSender<ArtRequest>,
+    art_tx: mpsc::UnboundedSender<ArtJob>,
     scroll: UniformListScrollHandle,
     search: Entity<InputState>,
     cols: usize,
@@ -155,7 +155,9 @@ struct Crate {
     plex: plex::Client,
     autoplay: Option<usize>,
     view: View,
-    album_scroll: gpui::ScrollHandle,
+    // The current page may be unmounted temporarily behind Now Playing.
+    page_scroll: gpui::ScrollHandle,
+    page_list_scroll: UniformListScrollHandle,
     results: search::Search,
     home: Option<plex::Home>,
     navigation: navigation::History,
@@ -389,6 +391,9 @@ impl Crate {
             naming: None,
             playlist_busy: false,
             playlist_scroll: UniformListScrollHandle::new(),
+            // GPUI clamps wheel deltas to measured content. Measure nearby
+            // rows on each side for fast scrolling, including after resize.
+            mix_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, px(520.0)),
             viz: std::rc::Rc::new(std::cell::RefCell::new(viz::Viz::load())),
             viz_layer: None,
             eq_autoeq: saved_autoeq,
@@ -415,7 +420,6 @@ impl Crate {
                 h
             },
             art: covers::Covers::default(),
-            requested: HashSet::new(),
             art_tx,
             scroll: UniformListScrollHandle::new(),
             search,
@@ -472,7 +476,8 @@ impl Crate {
             artist_generation: 0,
             artist_scroll: UniformListScrollHandle::new(),
             album_detail: HashMap::new(),
-            album_scroll: gpui::ScrollHandle::new(),
+            page_scroll: gpui::ScrollHandle::new(),
+            page_list_scroll: UniformListScrollHandle::new(),
             results: search::Search::new(search_tx),
             home: None,
             artist_tx,
@@ -741,6 +746,93 @@ fn fmt_ms(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60)
 }
 
+impl Crate {
+    fn library_grid(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let rows = self.cells().div_ceil(self.cols);
+        let rail = self.letter_rail(t, cx);
+
+        let grid = if self.lib_list {
+            uniform_list(
+                "albums-list",
+                self.cells(),
+                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| range.map(|i| this.list_row(i, cx)).collect::<Vec<_>>()),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+        } else {
+            uniform_list(
+                "albums",
+                rows,
+                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| range.map(|r| this.row(r, cx).into_any_element()).collect::<Vec<_>>()),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+        };
+        let sel_bar = self.naming_bar(t, cx).or_else(|| self.selection_bar(t, cx));
+        // Keep the last rows reachable above the floating bar.
+        let grid = if sel_bar.is_some() { grid.pb(px(72.0)) } else { grid };
+        let grid = div().flex_1().min_h_0().flex().relative().child(grid).children(if self.lib_list { None } else { rail }).children(sel_bar);
+        grid.into_any_element()
+    }
+
+    fn browse_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let compact = self.ui.compact;
+        let sidebar = (!compact).then(|| self.sidebar(t, cx));
+
+        let header = matches!(self.view, View::Library).then(|| self.library_header(t, cx));
+        let page = match &self.view {
+            View::Home => self.home_view(t, cx),
+            View::Artist { key, name, info } => {
+                let (key, name, info) = (key.clone(), name.clone(), info.clone());
+                self.artist_view(&key, &name, info.as_ref(), t, cx)
+            }
+            View::Library => self.library_grid(t, cx),
+            View::Soon("stations") => self.stations_view(t, cx),
+            View::Soon("audio") => self.audio_settings_view(t, cx),
+            View::Soon("artists") => self.artists_view(t, cx),
+            View::Soon("tracks") => self.tracks_view(t, cx),
+            View::Soon("history") => self.history_view(t, cx),
+            View::Soon("playlists") => self.playlists_view(t, cx),
+            View::Soon("genres") => self.genres_view(t, cx),
+            View::Soon("offline") => self.offline_view(t, cx),
+            View::Soon("queue") => self.queue_view(t, cx),
+            View::Soon("sonic") => self.sonic_view(t, cx),
+            View::Soon(name) => self.soon_view(name, t),
+            View::Album { ix, tracks } => {
+                let (ix, tracks) = (*ix, tracks.clone());
+                self.album_view(ix, tracks.as_ref(), t, cx)
+            }
+            View::Playlist { key, title, detail } => {
+                let (key, title, detail) = (key.clone(), title.clone(), detail.clone());
+                self.playlist_view(&key, &title, detail.as_deref(), t, cx)
+            }
+            View::Mix { id } => self.mix_view(id, cx),
+        };
+        let naming = if matches!(self.view, View::Library) { None } else { self.naming_bar(t, cx) };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .children(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .when(!compact, |d| d.child(self.top_bar(t, cx)))
+                    .when(compact, |d| d.pt(px(16.0)))
+                    .children(header)
+                    .child(page)
+                    // The Albums grid places its own; other pages get it here.
+                    .children(naming),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for Crate {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -770,99 +862,26 @@ impl Render for Crate {
         let usable = (vw - side - PAD_X * 2.0).max(240.0);
         self.ui.content_w = usable;
         self.grid_layout(vw - side - PAD_X);
-        let rows = self.cells().div_ceil(self.cols);
-
         self.bench_tick(window, cx);
 
-        let sidebar = (!compact).then(|| self.sidebar(&t, cx));
-
-        let header = matches!(self.view, View::Library).then(|| self.library_header(&t, cx));
-        let rail = self.letter_rail(&t, cx);
-
-        let grid = if self.lib_list {
-            uniform_list(
-                "albums-list",
-                self.cells(),
-                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| range.map(|i| this.list_row(i, cx)).collect::<Vec<_>>()),
-            )
-            .track_scroll(&self.scroll)
-            .flex_1()
-        } else {
-            uniform_list(
-                "albums",
-                rows,
-                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| range.map(|r| this.row(r, cx).into_any_element()).collect::<Vec<_>>()),
-            )
-            .track_scroll(&self.scroll)
-            .flex_1()
-        };
-        let sel_bar = self.naming_bar(&t, cx).or_else(|| self.selection_bar(&t, cx));
-        // Keep the last rows reachable above the floating bar.
-        let grid = if sel_bar.is_some() { grid.pb(px(72.0)) } else { grid };
-        let grid = div().flex_1().min_h_0().flex().relative().child(grid).children(if self.lib_list { None } else { rail }).children(sel_bar);
-
-        let page = match &self.view {
-            View::Home => self.home_view(&t, cx),
-            View::Artist { key, name, info } => {
-                let (key, name, info) = (key.clone(), name.clone(), info.clone());
-                self.artist_view(&key, &name, info.as_ref(), &t, cx)
-            }
-            View::Library => grid.into_any_element(),
-            View::Soon("stations") => self.stations_view(&t, cx),
-            View::Soon("audio") => self.audio_settings_view(&t, cx),
-            View::Soon("artists") => self.artists_view(&t, cx),
-            View::Soon("tracks") => self.tracks_view(&t, cx),
-            View::Soon("history") => self.history_view(&t, cx),
-            View::Soon("playlists") => self.playlists_view(&t, cx),
-            View::Soon("genres") => self.genres_view(&t, cx),
-            View::Soon("offline") => self.offline_view(&t, cx),
-            View::Soon("queue") => self.queue_view(&t, cx),
-            View::Soon("sonic") => self.sonic_view(&t, cx),
-            View::Soon(name) => self.soon_view(name, &t),
-            View::Album { ix, tracks } => {
-                let (ix, tracks) = (*ix, tracks.clone());
-                self.album_view(ix, tracks.as_ref(), &t, cx)
-            }
-            View::Playlist { key, title, detail } => {
-                let (key, title, detail) = (key.clone(), title.clone(), detail.clone());
-                self.playlist_view(&key, &title, detail.as_deref(), &t, cx)
-            }
-            View::Mix { id } => {
-                let id = id.clone();
-                self.mix_view(&id, &t, cx)
-            }
-        };
-        let naming = self.naming_bar(&t, cx);
-        let main_area = if compact && self.ui.compact_playing && self.playback.now.is_some() {
+        // Only the visible page registers visualizer bars and builds rows.
+        // Keep the navigation and scroll handles alive behind Now Playing.
+        let full_player = self.overlay_shown();
+        // A focused button or menu in the outgoing page disappears from
+        // GPUI's dispatch tree. Keep app shortcuts reachable after the swap.
+        if full_player && !self.ui.full_player_visible && !self.ui.palette {
+            window.focus(&self.focus, cx);
+        }
+        self.ui.full_player_visible = full_player;
+        let main_area = if full_player {
+            self.now_playing_view(&t, cx)
+        } else if compact && self.ui.compact_playing && self.playback.now.is_some() {
             self.tile_view(&t, cx)
         } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .children(sidebar)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .relative()
-                        .when(!compact, |d| d.child(self.top_bar(&t, cx)))
-                        .when(compact, |d| d.pt(px(16.0)))
-                        .children(header)
-                        .child(page)
-                        // The Albums grid places its own; other pages get it here.
-                        .children(if matches!(self.view, View::Library) { None } else { naming }),
-                )
-                .into_any_element()
+            self.browse_view(&t, cx)
         };
-        let player = if compact { self.compact_nav(&t, cx) } else { self.player_bar(&t, cx) };
+        let player = (!full_player).then(|| if compact { self.compact_nav(&t, cx) } else { self.player_bar(&t, cx) });
         let palette = self.ui.palette.then(|| self.palette_view(&t, cx));
-        let now_playing = (self.ui.now_playing && self.playback.now.is_some() && !compact)
-            .then(|| div().absolute().inset_0().occlude().child(self.now_playing_view(&t, cx)));
-
         let toast = self.status_toast(&t, cx);
         let el = div()
             .key_context("Crate")
@@ -925,14 +944,9 @@ impl Render for Crate {
             .text_color(rgb(t.text))
             .font_family("Inter")
             .child(main_area)
-            .child(player)
-            .children(now_playing)
+            .children(player)
             .children(toast)
             .children(palette);
-        // Now Playing covers the player bar (still built underneath it).
-        if self.ui.now_playing && self.playback.now.is_some() && !self.ui.compact {
-            self.viz.borrow_mut().keep_live_bars(&["np-bar"]);
-        }
         self.diagnostics.record_frame(t0.elapsed());
         el
     }

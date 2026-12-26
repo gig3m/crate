@@ -1,7 +1,7 @@
 //! Library snapshots, derived album and artist lists, and asynchronous data loading.
 use crate::{
     Crate, View, library,
-    plex::{self, Album, ArtRequest, ArtResult, Track, TracksRequest},
+    plex::{self, Album, ArtResult, Track, TracksRequest},
     startup_mark,
 };
 use gpui::{Context, Image, ImageFormat};
@@ -403,24 +403,27 @@ impl Crate {
 
         // Art results stream back the same way.
         cx.spawn(async move |this, cx| {
-            let mut failures = HashMap::<String, u8>::new();
             while let Some(res) = art_rx.recv().await {
+                let mut request = res.request;
+                if !request.wanted() {
+                    continue;
+                }
                 if res.bytes.is_none() {
-                    // Keep the request marked in flight while waiting. Retry even
-                    // on static pages, without tying up a download permit.
-                    let count = failures.entry(res.thumb.clone()).or_default();
-                    *count = count.saturating_add(1);
-                    let delay = art_retry_delay(*count);
-                    if delay.is_none() {
-                        failures.remove(&res.thumb);
-                    }
+                    // Retry even on static pages. A seek or reconnect can
+                    // invalidate this specific attempt during the delay.
+                    let delay = art_retry_delay(request.attempt);
                     let this = this.clone();
                     cx.spawn(async move |cx| {
                         cx.background_executor().timer(delay.unwrap_or(Duration::from_secs(300))).await;
                         this.update(cx, |this, _| {
-                            this.requested.remove(&res.thumb);
+                            if !request.wanted() {
+                                return;
+                            }
                             if delay.is_some() {
-                                this.request_thumb(&res.thumb);
+                                request.attempt += 1;
+                                let _ = this.art_tx.send(plex::ArtJob::Load(request));
+                            } else {
+                                this.art.end_request(&request.thumb);
                             }
                         })
                         .ok();
@@ -428,14 +431,13 @@ impl Crate {
                     .detach();
                     continue;
                 }
-                failures.remove(&res.thumb);
                 static FIRST_ART: std::sync::Once = std::sync::Once::new();
                 FIRST_ART.call_once(|| startup_mark("first cover arrived"));
                 let ok = this
                     .update(cx, |this, cx| {
                         if let Some(bytes) = res.bytes {
                             let fmt = if bytes.starts_with(&[0x89, b'P']) { ImageFormat::Png } else { ImageFormat::Jpeg };
-                            this.art.insert(res.thumb, Arc::new(Image::from_bytes(fmt, bytes)));
+                            this.art.insert(request.thumb, Arc::new(Image::from_bytes(fmt, bytes)));
                             cx.notify();
                         }
                     })
@@ -452,9 +454,9 @@ impl Crate {
         self.request_thumb(&album.thumb);
     }
 
-    pub(crate) fn request_thumb(&mut self, thumb: &str) {
-        if !thumb.is_empty() && !self.art.contains_key(thumb) && self.requested.insert(thumb.to_string()) {
-            let _ = self.art_tx.send(ArtRequest { thumb: thumb.to_string() });
+    pub(crate) fn request_thumb(&self, thumb: &str) {
+        if let Some(request) = self.art.request(thumb) {
+            let _ = self.art_tx.send(plex::ArtJob::Load(request));
         }
     }
 

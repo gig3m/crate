@@ -230,7 +230,7 @@ impl Crate {
                     }));
                 Some(div().px(px(PAD_X)).child(row))
             }).collect::<Vec<_>>()
-        })).flex_1();
+        })).track_scroll(&self.page_list_scroll).flex_1();
         div().flex_1().min_h_0().flex().flex_col()
             .child(title("Most played", format!("your top {} tracks", top.len()), t))
             .child(rows).into_any_element()
@@ -257,7 +257,7 @@ impl Crate {
                     .on_click(cx.listener(move |this, _, _, cx| this.play_track_in_album(&tr.album_key, tr.rating_key.clone(), cx)));
                 Some(div().px(px(PAD_X)).child(row))
             }).collect::<Vec<_>>()
-        })).flex_1();
+        })).track_scroll(&self.page_list_scroll).flex_1();
         div().flex_1().min_h_0().flex().flex_col()
             .child(title("History", "plays from every client on your server".into(), t))
             .child(rows).into_any_element()
@@ -296,6 +296,7 @@ impl Crate {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
             .flex()
             .flex_col()
             .child(title("Playlists", format!("{} playlists · click to open", lists.len()), t))
@@ -414,6 +415,7 @@ impl Crate {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
             .flex()
             .flex_col()
             .child(title("Offline", format!("{n} albums · {} on disk", fmt_bytes(total)), t)
@@ -477,6 +479,7 @@ impl Crate {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
             .flex()
             .flex_col()
             .child(title("Genres & Moods", "pick one to filter your albums".into(), t))

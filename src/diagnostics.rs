@@ -231,7 +231,11 @@ impl Crate {
                                 }
                             }
                             "bottom" => {
-                                this.album_scroll.scroll_to_bottom();
+                                if matches!(this.view, View::Mix { .. }) {
+                                    this.mix_scroll.scroll_to_end();
+                                } else {
+                                    this.page_scroll.scroll_to_bottom();
+                                }
                                 this.settings_scroll.scroll_to_bottom();
                                 cx.notify();
                             }

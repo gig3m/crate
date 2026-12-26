@@ -82,11 +82,7 @@ impl Crate {
         let elapsed = if len > 0 && s.elapsed_ms.saturating_add(5000) >= len { 0 } else { s.elapsed_ms };
         self.playback.shuffle = s.shuffle;
         let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
-        for t in &s.tracks {
-            self.request_thumb(&t.thumb.clone());
-        }
         self.playback.queue_seq += 1;
-        let tracks = s.tracks.clone();
         // A mix's queue: give back its page (the queue as its batch), so
         // "Playing from" still opens it.
         if let Some(id) = s.context_key.as_deref().and_then(|k| k.strip_prefix("mix:"))
@@ -97,15 +93,16 @@ impl Crate {
                 desc: String::new(),
                 source,
                 station: s.refill.clone(),
-                tracks: Some(tracks.clone()),
+                tracks: Some(s.tracks.clone()),
                 error: None,
                 load_gen: 0,
             });
         }
         self.playback.now = Some(crate::Now::restored(s.context, s.context_key, s.tracks, idx, elapsed, s.refill, s.orig_order, self.playback.queue_seq));
+        self.request_queue_art();
         // Loudness for leveling, fetched in the background like any queue's.
         if self.leveling != crate::theme::Leveling::Off {
-            self.fill_gains(&tracks, idx, cx);
+            self.fill_queue_gains(idx, cx);
         }
         cx.notify();
     }

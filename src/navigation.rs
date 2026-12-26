@@ -123,7 +123,9 @@ impl Crate {
         if self.naming.take().is_some() {
             self.ui.refocus = true;
         }
-        self.album_scroll = gpui::ScrollHandle::new();
+        self.page_scroll = gpui::ScrollHandle::new();
+        self.page_list_scroll = UniformListScrollHandle::new();
+        self.mix_scroll.reset(0);
         self.ui.cursor = None;
     }
 
@@ -203,7 +205,7 @@ impl Crate {
         self.go(View::Artist { key: key.clone(), name, info: None });
         self.request_sonic_artists(key.clone(), cx);
         self.request_artist_kinds(key.clone(), cx);
-        self.album_scroll = gpui::ScrollHandle::new();
+        self.page_scroll = gpui::ScrollHandle::new();
         self.ui.cursor = None;
         cx.notify();
         self.load_artist_info(key, cx);
@@ -257,7 +259,7 @@ impl Crate {
         self.request_album_detail(album.rating_key.clone(), cx);
         self.request_sonic_albums(album.rating_key.clone(), cx);
         self.request_edition_formats(&album, cx);
-        self.album_scroll = gpui::ScrollHandle::new();
+        self.page_scroll = gpui::ScrollHandle::new();
         self.ui.cursor = None;
         cx.notify();
         self.load_album_tracks(ix, cx);
