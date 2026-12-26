@@ -76,6 +76,48 @@ fn track_key(id: &str, path: &Path) -> Option<String> {
     Some(format!("{id}-t{}", hash(path.to_str()?)))
 }
 
+// A file event only needs to inspect its own paths. Remember the directories
+// that could have moved away and whether all tracks share a single drive.
+pub(super) struct FolderIndex {
+    pub(super) directories: HashSet<PathBuf>,
+    pub(super) tracks: usize,
+    root: Option<(u64, u64)>,
+    registration: Option<String>,
+    uniform: bool,
+}
+
+impl FolderIndex {
+    pub(super) fn build(entries: &[Entry]) -> Self {
+        let root = entries.first().and_then(|e| e.root);
+        let registration = entries.first().and_then(|e| e.registration.clone());
+        let mut directories = HashSet::new();
+        let mut uniform = true;
+        let mut last_parent = None;
+        for e in entries {
+            uniform &= e.root == root && e.registration == registration && e.mount.is_none();
+            let Some(parent) = e.path.as_deref().and_then(Path::parent) else { continue };
+            if last_parent == Some(parent.as_os_str()) {
+                continue;
+            }
+            last_parent = Some(parent.as_os_str());
+            for dir in parent.ancestors() {
+                if directories.contains(dir) {
+                    break;
+                }
+                directories.insert(dir.to_owned());
+            }
+        }
+        Self { directories, tracks: entries.len(), root, registration, uniform }
+    }
+}
+
+struct Scan<'a> {
+    items: Vec<Entry>,
+    kept: HashSet<&'a str>,
+    skipped: HashSet<PathBuf>,
+    selection: Option<HashSet<PathBuf>>,
+}
+
 pub(super) fn refresh(
     lib: &Library,
     root: &Path,
@@ -83,29 +125,26 @@ pub(super) fn refresh(
     registration: Option<&str>,
     events: Option<watch::Changes>,
 ) -> Result<(bool, usize)> {
-    use std::os::unix::fs::MetadataExt;
-    let old = lib.index();
-    let mut selection = events.and_then(|changes| changes.paths(id, &old));
-    if let Some(paths) = &selection {
-        if paths.is_empty() {
-            return Ok((false, lib.unavailable.lock().unwrap().get(id).map_or(0, HashSet::len)));
+    let mut old = lib.index();
+    let mut retried = false;
+    let (changed, skipped, selection) = loop {
+        let selection = events.as_ref().and_then(|changes| changes.paths(id, &old));
+        if selection.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok((retried, lib.unavailable.lock().unwrap().get(id).map_or(0, HashSet::len)));
         }
-        let meta = root.metadata()?;
-        let identity = Some((meta.dev(), meta.ino()));
-        // A partial scan cannot authorize replacing a drive or clearing a
-        // mount warning. Run all the normal safeguards in those cases.
-        if old
-            .entries
-            .values()
-            .filter(|e| e.track.rating_key.starts_with(id))
-            .any(|e| e.root != identity || e.registration.as_deref() != registration || e.mount.is_some())
-        {
-            selection = None;
+        let Scan { items, kept, skipped, selection } = scan_inner(root, id, &old, registration, selection)?;
+        let paths = selection.as_ref().map(|paths| paths.iter().filter_map(|p| track_key(id, p)).collect());
+        let scope = MediaScope::Folder { previous: &old, kept, paths };
+        if let Some(changed) = lib.write_media(id, items, scope)? {
+            break (changed || retried, skipped, selection);
         }
-    }
-    let (items, skipped) = scan_inner(root, id, &old, registration, selection.as_ref())?;
-    let keys = selection.as_ref().map(|paths| paths.iter().filter_map(|p| track_key(id, p)).collect());
-    let changed = lib.write_media(id, items, keys)?;
+        // Never publish an intermediate index. Retry once against just this
+        // source, including the original event paths for moved directories.
+        ensure!(!retried, "Music source changed again during scan. Refresh to retry");
+        let source = lib.sources.iter().find(|p| p.id() == id).context("Music source changed")?;
+        old = Arc::new(lib.read_index(std::slice::from_ref(source))?);
+        retried = true;
+    };
     // An event for one file can clear its warning, but cannot tell us
     // whether any other file or directory is now readable.
     let mut unavailable = lib.unavailable.lock().unwrap();
@@ -121,16 +160,18 @@ pub(super) fn refresh(
 
 #[cfg(test)]
 pub(super) fn scan(root: &Path, id: &str, previous: &Index, registration: Option<&str>) -> Result<(Vec<Entry>, usize)> {
-    scan_inner(root, id, previous, registration, None).map(|(items, skipped)| (items, skipped.len()))
+    let Scan { mut items, kept, skipped, .. } = scan_inner(root, id, previous, registration, None)?;
+    items.extend(kept.into_iter().map(|key| previous.entries[key].clone()));
+    Ok((items, skipped.len()))
 }
 
-fn scan_inner(
+fn scan_inner<'a>(
     root: &Path,
     id: &str,
-    previous: &Index,
+    previous: &'a Index,
     registration: Option<&str>,
-    selection: Option<&HashSet<PathBuf>>,
-) -> Result<(Vec<Entry>, HashSet<PathBuf>)> {
+    selection: Option<HashSet<PathBuf>>,
+) -> Result<Scan<'a>> {
     ensure!(root.canonicalize()? == root && root.is_dir(), "Music folder unavailable");
     use std::os::unix::fs::MetadataExt;
     let root_id = || -> Result<_> {
@@ -138,35 +179,45 @@ fn scan_inner(
         Ok((meta.dev(), meta.ino()))
     };
     let identity = root_id()?;
+    // Partial scans cannot vouch for a replacement drive or clear a mount warning.
+    let folder = previous.folders.get(id);
+    let same_drive = folder.is_some_and(|folder| {
+        folder.tracks == 0 || (folder.uniform && folder.root == Some(identity) && folder.registration.as_deref() == registration)
+    });
+    let selection = selection.filter(|_| same_drive);
     // A new registration requests a clean scan even if the path is the
     // same. Do not discard a previous catalog for an empty mount point.
-    let reset =
-        previous.entries.values().any(|e| e.track.rating_key.starts_with(id) && e.registration.as_deref() != registration);
+    let reset = !same_drive
+        && previous.entries.values().any(|e| e.track.rating_key.starts_with(id) && e.registration.as_deref() != registration);
     let empty = Index::default();
     let old = if reset { &empty } else { previous };
-    let selected = |p: &Path| selection.is_none_or(|paths| paths.contains(p));
-    let ancestors = selection.map(|paths| paths.iter().flat_map(|p| p.ancestors()).collect::<HashSet<_>>());
+    let selected = |p: &Path| selection.as_ref().is_none_or(|paths| paths.contains(p));
+    let ancestors = selection.as_ref().map(|paths| paths.iter().flat_map(|p| p.ancestors()).collect::<HashSet<_>>());
     let mut items = vec![];
+    let mut kept = HashSet::with_capacity(if selection.is_none() && !reset { folder.map_or(0, |f| f.tracks) } else { 0 });
+    let mut kept_root = false;
     let mut unreadable = vec![];
     let mut damaged = HashMap::new();
     // A drive mounted under the music folder may disappear independently.
     // Keep its rows until its mount point is on a distinct device again.
-    let mounts: HashSet<_> =
-        old.entries.values().filter(|e| e.track.rating_key.starts_with(id)).filter_map(|e| e.mount.as_ref()).collect();
     let mounted = |path: &Path| {
         path.metadata().ok().zip(path.parent().and_then(|p| p.metadata().ok())).is_some_and(|(m, p)| m.dev() != p.dev())
     };
-    for path in mounts {
-        if !mounted(path) {
-            unreadable.push(path.clone());
+    if !same_drive {
+        let mounts: HashSet<_> =
+            old.entries.values().filter(|e| e.track.rating_key.starts_with(id)).filter_map(|e| e.mount.as_ref()).collect();
+        for path in mounts {
+            if !mounted(path) {
+                unreadable.push(path.clone());
+            }
         }
     }
     let mut mount_cache = HashMap::new();
-    for item in walkdir::WalkDir::new(root)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|item| ancestors.as_ref().is_none_or(|paths| paths.contains(item.path())))
-    {
+    // WalkDir sorts children before filter_entry can skip a sibling directory.
+    // There is no ordering to preserve for a single-file notification.
+    let walk = walkdir::WalkDir::new(root);
+    let walk = if selection.as_ref().is_some_and(|paths| paths.len() == 1) { walk } else { walk.sort_by_file_name() };
+    for item in walk.into_iter().filter_entry(|item| ancestors.as_ref().is_none_or(|paths| paths.contains(item.path()))) {
         let item = match item {
             Ok(item) => item,
             Err(e) if e.depth() > 0 && e.path().is_some() => {
@@ -183,7 +234,6 @@ fn scan_inner(
         if unreadable.iter().any(|prefix| path.starts_with(prefix)) {
             continue;
         }
-        let codec = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let Some(key) = track_key(id, &path) else {
             continue;
         };
@@ -218,13 +268,20 @@ fn scan_inner(
         let stamp =
             m.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() ^ ((m.len() as u128) << 64);
         if selection.is_none()
-            && let Some(e) = old.entries.get(&key).filter(|e| e.stamp == stamp)
+            && !reset
+            && let Some(e) = previous.entries.get(&key).filter(|e| e.stamp == stamp)
         {
+            if e.root == Some(identity) && e.mount == mount {
+                ensure!(kept.insert(e.track.rating_key.as_str()), "Duplicate track in source");
+                kept_root |= mount.is_none();
+                continue;
+            }
             let mut saved = e.clone();
             saved.mount = mount;
             items.push(saved);
             continue;
         }
+        let codec = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let (mut t, year, _, alac) = match read(&path, &codec) {
             Ok(v) => v,
             Err(e) => {
@@ -262,20 +319,24 @@ fn scan_inner(
     }
     ensure!(identity == root_id()?, "Music drive changed during scan");
     ensure!(!reset || !items.is_empty(), "No readable music found in the replacement folder. Keeping the previous catalog");
+    if same_drive && damaged.is_empty() && unreadable.is_empty() {
+        return Ok(Scan { items, kept, selection, skipped: HashSet::new() });
+    }
     let mut seen: HashSet<_> = items.iter().map(|e| e.track.rating_key.clone()).collect();
     // A nested volume can mount even when its parent drive is missing.
     // Only a track on the root filesystem can vouch for other root tracks.
-    let overlap = seen.iter().any(|k| old.entries.contains_key(k));
-    let root_overlap = root_tracks_overlap(&items, old);
+    let overlap = !kept.is_empty() || seen.iter().any(|k| old.entries.contains_key(k));
+    let root_overlap = kept_root || root_tracks_overlap(&items, old);
     for e in previous.entries.values().filter(|e| e.track.rating_key.starts_with(id)) {
         if !reset && e.root != Some(identity) && (!overlap || (e.mount.is_none() && !root_overlap)) {
             anyhow::bail!("Music drive unavailable or changed. Re-add this folder in Music sources to accept a new layout")
         }
-        if e.path.as_ref().is_some_and(|p| !selected(p)) {
+        if (damaged.is_empty() && unreadable.is_empty()) || e.path.as_ref().is_some_and(|p| !selected(p)) {
             continue;
         }
         if (damaged.contains_key(&e.track.rating_key)
             || e.path.as_ref().is_some_and(|p| unreadable.iter().any(|prefix| p.starts_with(prefix))))
+            && !kept.contains(e.track.rating_key.as_str())
             && seen.insert(e.track.rating_key.clone())
         {
             let mut saved = e.clone();
@@ -294,7 +355,7 @@ fn scan_inner(
         e.root = Some(identity);
     }
     unreadable.extend(damaged.keys().filter_map(|key| previous.entries.get(key)?.path.clone()));
-    Ok((items, unreadable.into_iter().collect()))
+    Ok(Scan { items, kept, selection, skipped: unreadable.into_iter().collect() })
 }
 
 pub(super) fn root_tracks_overlap(items: &[Entry], old: &Index) -> bool {

@@ -143,14 +143,28 @@ struct Entry {
     album_favorite: Option<bool>,
     codec: String,
 }
+#[derive(PartialEq)]
+struct MediaVersion {
+    external: i64,
+    sources: HashMap<String, u64>,
+}
+impl MediaVersion {
+    fn for_source(&self, source: &str) -> (i64, u64) {
+        (self.external, self.sources.get(source).copied().unwrap_or_default())
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
+    version: Option<MediaVersion>,
+    folders: HashMap<String, local::FolderIndex>,
     pub albums: Vec<Album>,
     entries: HashMap<String, Entry>,
     by_album: HashMap<String, Vec<String>>,
     by_artist: HashMap<String, Vec<String>>,
     search: Vec<(String, String)>,
     pub duplicates: HashSet<String>,
+    matched_local_albums: Vec<(String, bool)>,
     lossless: HashMap<String, Vec<String>>,
 }
 impl Index {
@@ -171,6 +185,9 @@ impl Index {
         });
         let first = choices.next()?;
         choices.next().is_none().then_some(first)
+    }
+    fn available(&self, album: &str) -> bool {
+        self.by_album[album].iter().all(|key| self.entries[key].path.as_ref().is_some_and(|p| p.is_file()))
     }
     fn build(mut entries: Vec<Entry>) -> Self {
         let mut data = Self {
@@ -218,11 +235,15 @@ impl Index {
             let matches = ids.iter().filter_map(|id| data.preferred(&data.entries[id].track)).collect::<Vec<_>>();
             if let Some(first) = matches.first()
                 && matches.len() == ids.len()
-                && matches.iter().all(|e| e.path.as_ref().is_some_and(|p| p.is_file()))
                 && first.year == a.year
                 && data.by_album[&first.track.album_key].iter().eq(matches.iter().map(|e| &e.track.rating_key))
             {
-                data.duplicates.insert(a.rating_key.clone());
+                let album = first.track.album_key.clone();
+                let available = data.available(&album);
+                data.matched_local_albums.push((album, available));
+                if available {
+                    data.duplicates.insert(a.rating_key.clone());
+                }
             }
         }
         // Duplicate visibility is fixed for the lifetime of this snapshot.
@@ -238,9 +259,15 @@ impl Index {
         Ok(ids.iter().map(|id| self.entries[id].track.clone()).collect())
     }
 }
+enum MediaScope<'a> {
+    Full,
+    Folder { previous: &'a Index, kept: HashSet<&'a str>, paths: Option<HashSet<String>> },
+}
+
 pub struct Library {
     pub sources: Vec<Provider>,
     db: Mutex<Connection>,
+    media_revisions: Mutex<HashMap<String, u64>>,
     data: RwLock<Arc<Index>>,
     pub plex: bool,
     pub status: RwLock<Vec<String>>,
@@ -290,6 +317,7 @@ impl Library {
         let lib = Arc::new(Self {
             sources: cfg.sources,
             db: Mutex::new(db),
+            media_revisions: Default::default(),
             data: Default::default(),
             plex,
             status: Default::default(),
@@ -306,36 +334,87 @@ impl Library {
     pub fn index(&self) -> Arc<Index> {
         self.data.read().unwrap().clone()
     }
+    // SQLite's data_version covers commits on other connections. Count our
+    // own media commits by source under the database lock. A simultaneous
+    // Jellyfin update needn't invalidate the rows retained by a folder scan.
+    fn media_version(&self, db: &Connection) -> Result<MediaVersion> {
+        let external = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(MediaVersion { external, sources: self.media_revisions.lock().unwrap().clone() })
+    }
     fn reload(&self) -> Result<()> {
-        let mut entries = Vec::<Entry>::new();
-        let db = self.db.lock().unwrap();
-        for source in &self.sources {
-            let mut stmt = db.prepare("SELECT entry FROM media WHERE source=?")?;
-            let rows = stmt.query_map([source.id()], |r| r.get::<_, Vec<u8>>(0))?;
-            for row in rows {
-                entries.push(serde_json::from_slice(&row?)?)
-            }
+        // A missing drive keeps its cached tracks but can expose their Jellyfin
+        // counterparts. Recheck only complete matches outside the database lock.
+        let current = self.index();
+        let version = self.media_version(&self.db.lock().unwrap())?;
+        if current.version.as_ref() == Some(&version)
+            && current.matched_local_albums.iter().all(|(album, available)| current.available(album) == *available)
+        {
+            return Ok(());
         }
-        drop(db);
-        *self.data.write().unwrap() = Arc::new(Index::build(entries));
+        drop(current);
+        let index = self.read_index(&self.sources)?;
+        *self.data.write().unwrap() = Arc::new(index);
         Ok(())
     }
+    fn read_index(&self, sources: &[Provider]) -> Result<Index> {
+        let mut entries = Vec::<Entry>::new();
+        let mut folders = Vec::new();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let version = self.media_version(&tx)?;
+        for source in sources {
+            let id = source.id();
+            let start = entries.len();
+            let mut stmt = tx.prepare("SELECT entry FROM media WHERE source=?")?;
+            let mut rows = stmt.query([&id])?;
+            while let Some(row) = rows.next()? {
+                entries.push(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?)
+            }
+            if matches!(source, Provider::Local { .. }) {
+                folders.push((id, start..entries.len()));
+            }
+        }
+        tx.commit()?;
+        drop(db);
+        let folders = folders.into_iter().map(|(id, range)| (id, local::FolderIndex::build(&entries[range]))).collect();
+        let mut index = Index::build(entries);
+        index.version = Some(version);
+        index.folders = folders;
+        Ok(index)
+    }
     fn replace(&self, source: &str, entries: Vec<Entry>) -> Result<()> {
-        self.write_media(source, entries, None).map(|_| ())
+        self.write_media(source, entries, MediaScope::Full).map(|_| ())
     }
 
     // Reconcile a complete source or just the track IDs touched by a
     // filesystem batch. Never delete a row outside that scope.
-    fn write_media(&self, source: &str, entries: Vec<Entry>, scope: Option<HashSet<String>>) -> Result<bool> {
+    // None means that another scan committed first. The caller must recheck
+    // drive and mount safeguards against those rows before deleting anything.
+    fn write_media(&self, source: &str, entries: Vec<Entry>, scope: MediaScope<'_>) -> Result<Option<bool>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let mut stale = match scope {
-            Some(ids) => ids,
-            None => {
+            MediaScope::Folder { previous, kept, paths } => {
+                let current = self.media_version(&tx)?.for_source(source);
+                if previous.version.as_ref().map(|v| v.for_source(source)) != Some(current) {
+                    return Ok(None);
+                }
+                if let Some(paths) = paths {
+                    paths
+                } else if previous.folders.get(source).is_some_and(|folder| kept.len() == folder.tracks) {
+                    HashSet::new()
+                } else {
+                    previous.entries.keys().filter(|key| key.starts_with(source) && !kept.contains(key.as_str())).cloned().collect()
+                }
+            }
+            MediaScope::Full => {
                 let mut stmt = tx.prepare("SELECT id FROM media WHERE source=?")?;
                 stmt.query_map([source], |row| row.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?
             }
         };
+        if entries.is_empty() && stale.is_empty() {
+            return Ok(Some(false));
+        }
         let mut changed = false;
         {
             let mut insert=tx.prepare("INSERT INTO media VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET entry=excluded.entry WHERE media.source=excluded.source AND media.entry<>excluded.entry")?;
@@ -370,7 +449,10 @@ impl Library {
             }
         }
         tx.commit()?;
-        Ok(changed)
+        if changed {
+            *self.media_revisions.lock().unwrap().entry(source.to_owned()).or_default() += 1;
+        }
+        Ok(Some(changed))
     }
     pub fn seed_plex(&self, albums: &[Album]) -> Result<()> {
         self.db.lock().unwrap().execute("INSERT OR IGNORE INTO albums VALUES('plex',?)", [serde_json::to_vec(albums)?])?;

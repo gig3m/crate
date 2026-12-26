@@ -649,6 +649,162 @@ async fn watcher_tracks_file_and_directory_changes_without_a_server_refresh() ->
 }
 
 #[test]
+fn reload_checks_matching_local_files_even_when_rows_are_unchanged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = Config::folder(dir.path().to_str().unwrap())?;
+    let local_id = folder.id();
+    let server = Provider::Jellyfin(serde_json::from_value(json!({
+        "base":"http://localhost","server":"ab","user":"cd","token":"fixture","device":"test"
+    }))?);
+    let remote_id = server.id();
+    let lib = Library::new(Config { sources: vec![folder, server] }, false, Connection::open_in_memory()?)?;
+    let path = dir.path().join("t.flac");
+    std::fs::write(&path, b"test")?;
+    let mut local = jellyfin::entry(&local_id, &item())?;
+    local.path = Some(path.clone());
+    let remote = jellyfin::entry(&remote_id, &item())?;
+    lib.replace(&local_id, vec![local])?;
+    lib.replace(&remote_id, vec![remote.clone()])?;
+    lib.reload()?;
+    let first = lib.index();
+    assert!(first.duplicates.contains(&remote.track.album_key));
+    lib.reload()?;
+    assert!(Arc::ptr_eq(&first, &lib.index()));
+    std::fs::remove_file(&path)?;
+    lib.reload()?;
+    assert!(lib.index().duplicates.is_empty());
+    assert_eq!(lib.index().search.len(), 2);
+    std::fs::write(&path, b"test")?;
+    lib.reload()?;
+    assert!(lib.index().duplicates.contains(&remote.track.album_key));
+    assert_eq!(lib.index().search.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn another_source_commit_does_not_force_unchanged_tracks_through_sqlite() -> Result<()> {
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let sources = vec![Config::folder(a.path().to_str().unwrap())?, Config::folder(b.path().to_str().unwrap())?];
+    let lib = Library::new(Config { sources }, false, Connection::open_in_memory()?)?;
+    let scan = |ix: usize, path: &Path| local::refresh(&lib, path, &lib.sources[ix].id(), None, None);
+    wav(&a.path().join("a.wav"));
+    assert_eq!(scan(0, a.path())?, (true, 0));
+    lib.reload()?;
+    wav(&b.path().join("b.wav"));
+    assert_eq!(scan(1, b.path())?, (true, 0));
+    // total_changes doesn't count upserts whose WHERE filters out the update.
+    lib.db.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON media BEGIN SELECT RAISE(ABORT, 'unexpected upsert'); END;"
+    )?;
+    assert_eq!(scan(0, a.path())?, (false, 0));
+    lib.reload()?;
+    assert_eq!(lib.index().entries.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn refresh_reuses_only_a_current_index_and_reconciles_external_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("Music");
+    std::fs::create_dir(&root)?;
+    wav(&root.join("track.wav"));
+    let folder = Config::folder(root.to_str().unwrap())?;
+    let id = folder.id();
+    let db = dir.path().join("catalog.sqlite3");
+    let lib = Library::new(Config { sources: vec![folder] }, true, Connection::open(&db)?)?;
+    let refresh = || local::refresh(&lib, &root, &id, None, None);
+    assert_eq!(refresh()?, (true, 0));
+    lib.reload()?;
+    let first = lib.index();
+    assert_eq!(first.entries.len(), 1);
+    lib.seed_plex(&[Album { rating_key: "123".into(), ..first.albums[0].clone() }])?;
+    assert_eq!(refresh()?, (false, 0));
+    lib.reload()?;
+    assert!(Arc::ptr_eq(&first, &lib.index()));
+    assert_eq!(lib.snapshot()?.len(), 2);
+
+    // A second connection may commit during a scan. Neither full reconciliation
+    // nor the next reload may assume our cached track is still in the database.
+    let other = Connection::open(&db)?;
+    assert_eq!(other.execute("DELETE FROM media", [])?, 1);
+    assert_eq!(refresh()?, (true, 0));
+    lib.reload()?;
+    assert!(!Arc::ptr_eq(&first, &lib.index()));
+    assert_eq!(other.execute("DELETE FROM media", [])?, 1);
+    lib.reload()?;
+    assert!(lib.index().entries.is_empty());
+
+    // A second scan can also finish before the first commit has been published.
+    assert_eq!(refresh()?, (true, 0));
+    std::fs::remove_file(root.join("track.wav"))?;
+    assert_eq!(refresh()?, (true, 0));
+    lib.reload()?;
+    assert!(lib.index().entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stale_folder_scan_rechecks_newly_recorded_nested_mounts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("Music");
+    let mount = root.join("drive");
+    std::fs::create_dir_all(&mount)?;
+    wav(&root.join("root.wav"));
+    let folder = Config::folder(root.to_str().unwrap())?;
+    let id = folder.id();
+    let open = || Library::new(Config { sources: vec![folder.clone()] }, false, Connection::open(dir.path().join("db"))?);
+    let lib = open()?;
+    local::refresh(&lib, &root, &id, None, None)?;
+    lib.reload()?;
+
+    // A second instance sees the mounted drive before it disappears again.
+    let other = open()?;
+    let track = mount.join("nested.wav");
+    wav(&track);
+    let (mut entries, _) = local::scan(&root, &id, &other.index(), None)?;
+    entries.iter_mut().find(|e| e.path.as_ref() == Some(&track)).unwrap().mount = Some(mount);
+    other.replace(&id, entries)?;
+    std::fs::remove_file(&track)?;
+    let (_, skipped) = local::refresh(&lib, &root, &id, None, None)?;
+    lib.reload()?;
+    assert_eq!(lib.index().entries.len(), 2);
+    assert_eq!(skipped, 1);
+    Ok(())
+}
+
+#[test]
+fn cached_directory_move_and_changed_registration_force_full_scans() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let parent = root.join("artist.wav");
+    let album = parent.join("album");
+    std::fs::create_dir_all(&album)?;
+    wav(&album.join("one.wav"));
+    let sibling = root.join("sibling.wav");
+    wav(&sibling);
+    let folder = Config::folder(root.to_str().unwrap())?;
+    let id = folder.id();
+    let lib = Library::new(Config { sources: vec![folder] }, false, Connection::open_in_memory()?)?;
+    local::refresh(&lib, root, &id, None, None)?;
+    lib.reload()?;
+    std::fs::rename(&parent, root.join("moved"))?;
+    // Only the vanished ancestor was reported, and its name looks like audio.
+    assert_eq!(local::refresh(&lib, root, &id, None, Some(watch::Changes::file(parent)))?, (true, 0));
+    lib.reload()?;
+    let moved = root.join("moved/album/one.wav");
+    assert!(lib.index().entries.values().any(|e| e.path.as_ref() == Some(&moved)));
+    assert_eq!(lib.index().entries.len(), 2);
+
+    std::fs::remove_file(&sibling)?;
+    assert_eq!(local::refresh(&lib, root, &id, Some("new"), Some(watch::Changes::file(moved)))?, (true, 0));
+    lib.reload()?;
+    assert_eq!(lib.index().entries.len(), 1);
+    assert_eq!(lib.index().entries.values().next().unwrap().registration.as_deref(), Some("new"));
+    Ok(())
+}
+
+#[test]
 fn targeted_scan_reconciles_only_selected_tracks() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

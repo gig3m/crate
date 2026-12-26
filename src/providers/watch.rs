@@ -55,20 +55,16 @@ impl Changes {
         true
     }
 
-    pub(super) fn paths(self, id: &str, old: &Index) -> Option<HashSet<PathBuf>> {
+    pub(super) fn paths(&self, id: &str, old: &Index) -> Option<HashSet<PathBuf>> {
         if self.full || self.paths.iter().any(|p| p.is_dir()) {
             return None;
         }
         // Moved-away directories no longer exist. Check for old descendants.
-        if old
-            .entries
-            .values()
-            .filter(|e| e.track.rating_key.starts_with(id))
-            .any(|e| e.path.as_ref().is_some_and(|p| p.ancestors().skip(1).any(|a| self.paths.contains(a))))
-        {
+        let folder = old.folders.get(id)?;
+        if self.paths.iter().any(|path| folder.directories.contains(path)) {
             return None;
         }
-        Some(self.paths.into_iter().filter(|p| local::audio_path(p)).collect())
+        Some(self.paths.iter().filter(|p| local::audio_path(p)).cloned().collect())
     }
 }
 
