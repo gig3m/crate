@@ -145,7 +145,7 @@ impl Crate {
                 .items_end()
                 .justify_between()
                 .child(section("Pinned"))
-                .child(div().mr(px(2.0)).mb(px(2.0)).child(self.pin_add_button(t, cx))),
+                .child(div().mr(px(2.0)).mb(px(2.0)).child(self.pin_add_button(cx))),
         )
         .children(pinned)
         .child(div().flex_1())

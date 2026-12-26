@@ -1212,6 +1212,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-linux",
  "gpui-pre-platform",
+ "indexmap",
  "log",
  "mpris-server",
  "notify",

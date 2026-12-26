@@ -227,13 +227,15 @@ impl Crate {
         cx.notify();
     }
 
-    pub(crate) fn request_search_art(&mut self) {
+    pub(crate) fn request_search_art(&self) {
         // Local text appears immediately. Only fetch visible covers after
         // the same debounce as Plex search, including on scope switches.
         if self.results.debounced {
             for (_, item) in self.palette_items() {
-                if let palette::Item::Hit(hit) = item {
-                    self.request_thumb(&hit.thumb);
+                match item {
+                    palette::Item::Hit(hit) => self.request_thumb(&hit.thumb),
+                    palette::Item::Playlist(p) => self.request_thumb(&p.thumb),
+                    _ => {}
                 }
             }
         }

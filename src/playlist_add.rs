@@ -4,7 +4,7 @@
 //! named in a small bar at the bottom of the library.
 
 use gpui::{Context, Entity, FontWeight, Window, div, prelude::*, px, rgb};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{input::{Input, InputEvent, InputState}, menu::{PopupMenu, PopupMenuItem}};
 
 use crate::{Crate, theme::Theme};
 
@@ -168,6 +168,27 @@ impl Crate {
         cx.notify();
     }
 
+    /// Read the current writable playlists only when an Add menu opens.
+    pub(crate) fn playlist_destinations(
+        entity: gpui::WeakEntity<Self>,
+        mut menu: PopupMenu,
+        cx: &gpui::App,
+        choose: impl Fn(&mut Self, String, String, &mut Context<Self>) + Clone + 'static,
+    ) -> PopupMenu {
+        let Some(app) = entity.upgrade() else { return menu };
+        for (i, p) in app.read(cx).playlists().iter().filter(|p| !p.smart).enumerate() {
+            if i == 0 {
+                menu = menu.scrollable(true).separator();
+            }
+            let (key, title) = (p.rating_key.clone(), p.title.clone());
+            let (this, choose) = (entity.clone(), choose.clone());
+            menu = menu.item(PopupMenuItem::new(title.clone()).on_click(move |_, _, cx| {
+                this.update(cx, |this, cx| choose(this, key.clone(), title.clone(), cx)).ok();
+            }));
+        }
+        menu
+    }
+
     /// An "+ Playlist" pill: a new playlist of `keys` (named `name` by
     /// default), or add them to one of your playlists.
     pub(crate) fn playlist_menu(&self, id: impl Into<gpui::ElementId>, keys: Vec<String>, name: String, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -186,31 +207,24 @@ impl Crate {
     }
 
     fn playlist_menu_with(&self, id: impl Into<gpui::ElementId>, keys: Vec<String>, name: String, icon: Option<u32>, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui_component::{Sizable, button::{Button, ButtonVariants}, menu::{DropdownMenu, PopupMenuItem}};
+        use gpui_component::{Sizable, button::{Button, ButtonVariants}, menu::DropdownMenu};
         let this = cx.entity().downgrade();
-        let lists: Vec<(String, String)> =
-            self.home.as_ref().map(|h| h.playlists.iter().filter(|p| !p.smart).map(|p| (p.rating_key.clone(), p.title.clone())).collect()).unwrap_or_default();
+        let keys = std::rc::Rc::new(keys);
         let button = match icon {
             Some(c) => Button::new(id).ghost().xsmall().tooltip("Add to playlist").child(crate::icons::icon("plus", 14.0, c)),
             None => Button::new(id).ghost().label("+ Playlist"),
         };
         button
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, _, cx| {
                 let (t2, k2, n2) = (this.clone(), keys.clone(), name.clone());
                 menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {
-                    let (k, n) = (k2.clone(), n2.clone());
+                    let (k, n) = ((*k2).clone(), n2.clone());
                     t2.update(cx, |this, cx| this.start_naming(NameFor::Albums(k), n, window, cx)).ok();
                 }));
-                if !lists.is_empty() {
-                    menu = menu.separator();
-                }
-                for (key, title) in &lists {
-                    let (key, title, this, keys) = (key.clone(), title.clone(), this.clone(), keys.clone());
-                    menu = menu.item(PopupMenuItem::new(title.clone()).on_click(move |_, _, cx| {
-                        this.update(cx, |this, cx| this.add_items_to_playlist(keys.clone(), key.clone(), title.clone(), cx)).ok();
-                    }));
-                }
-                menu
+                let keys = keys.clone();
+                Self::playlist_destinations(this.clone(), menu, cx, move |this, key, title, cx| {
+                    this.add_items_to_playlist((*keys).clone(), key, title, cx);
+                })
             })
             .into_any_element()
     }
@@ -221,12 +235,10 @@ impl Crate {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(lists)) = rx.await else { return };
             this.update(cx, |this, cx| {
-                for p in &lists {
-                    this.request_thumb(&p.thumb);
-                }
                 if let Some(h) = this.home.as_mut() {
                     h.playlists = lists;
                     this.refresh.playlists_changed();
+                    this.index_playlists();
                 }
                 cx.notify();
             })

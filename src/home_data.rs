@@ -19,6 +19,7 @@ pub(crate) struct Refresh {
     // Only successful loads replace the page that owns deferred artwork and formats.
     snapshot: u64,
     playlists: u64,
+    playlist_positions: std::collections::HashMap<String, usize>,
 }
 
 async fn home_reply(rx: oneshot::Receiver<anyhow::Result<Home>>) -> anyhow::Result<Home> {
@@ -69,6 +70,30 @@ impl Refresh {
 }
 
 impl Crate {
+    pub(crate) fn playlists(&self) -> &[plex::Playlist] {
+        self.home.as_ref().map(|h| h.playlists.as_slice()).unwrap_or_default()
+    }
+
+    pub(crate) fn listed_playlist(&self, key: &str) -> Option<&plex::Playlist> {
+        self.playlists().get(*self.refresh.playlist_positions.get(key)?)
+    }
+
+    /// Called whenever Home or its playlists are replaced. The grid requests
+    /// art as rows appear, so only prefetch Home and the sidebar's covers.
+    pub(crate) fn index_playlists(&mut self) {
+        self.refresh.playlist_positions = self.playlists().iter().enumerate()
+            .map(|(i, p)| (p.rating_key.clone(), i)).collect();
+        let pinned = self.pins.iter().filter(|p| p.kind == pins::PinKind::Playlist)
+            .filter_map(|pin| self.listed_playlist(&pin.key));
+        for p in pinned.chain(self.playlists().iter().take(8)) {
+            self.request_thumb(&p.thumb);
+        }
+        // The search debounce can finish before Home supplies its playlists.
+        if self.ui.palette {
+            self.request_search_art();
+        }
+    }
+
     /// Fetch Home (hubs, playlists, stations). A failure retries with
     /// backoff; a successful load is refreshed when the window comes back
     /// after a while.
@@ -167,23 +192,11 @@ impl Crate {
         if first {
             startup_mark("home loaded");
         }
-        // Pinned playlists' current covers (any playlist, not just recent ones).
-        let pinned_covers: Vec<String> = self
-            .pins
-            .iter()
-            .filter(|p| p.kind == pins::PinKind::Playlist)
-            .filter_map(|p| home.playlists.iter().find(|l| l.rating_key == p.key).map(|l| l.thumb.clone()))
-            .collect();
-        for th in pinned_covers {
-            self.request_thumb(&th);
+        for item in home.rows.iter().flat_map(|r| &r.items) {
+            self.request_thumb(&item.thumb);
         }
-        let thumbs = home.rows.iter().flat_map(|r| r.items.iter().map(|i| i.thumb.clone()));
-        let thumbs: Vec<String> = thumbs
-            .chain(home.playlists.iter().take(8).map(|p| p.thumb.clone()))
-            .chain(home.last_played.iter().map(|(a, _)| a.thumb.clone()))
-            .collect();
-        for th in thumbs {
-            self.request_thumb(&th);
+        if let Some((album, _)) = &home.last_played {
+            self.request_thumb(&album.thumb);
         }
         // Test hook (first load only): click the first Recently Added card.
         let mut hub_click = None;
@@ -230,6 +243,7 @@ impl Crate {
         let filters: Vec<String> = home.mixes.iter().map(|m| m.2.clone()).collect();
         let snapshot = self.refresh.snapshot;
         self.home = Some(home);
+        self.index_playlists();
         if let Some((key, title)) = hub_click {
             self.open_hub_item("album", &key, &title, cx);
         }

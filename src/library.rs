@@ -175,17 +175,19 @@ impl Crate {
                 menu
             });
 
-        let home = self.home.as_ref();
-        let decades: Vec<(String, String)> = home.map(|h| h.decades.clone()).unwrap_or_default();
-        let moods: Vec<(String, String)> = home.map(|h| h.moods.clone()).unwrap_or_default();
-        let genres: Vec<(String, String)> = home.map(|h| h.genres.clone()).unwrap_or_default();
         let this = cx.entity().downgrade();
-        let mut sources = Vec::new();
-        if let Some(lib) = &self.plex.sources {
-            if lib.plex { sources.push(("source=plex".into(), "Plex".into())); }
-            sources.extend(lib.sources.iter().map(|s| (format!("source={}", s.id()), s.name())));
-        }
         let add_btn = Button::new("lib-add-filter").ghost().label("+ Filter").dropdown_menu(move |menu, window, cx| {
+            let Some(app) = this.upgrade() else { return menu };
+            let app = app.read(cx);
+            let home = app.home.as_ref();
+            let decades: Vec<(String, String)> = home.map(|h| h.decades.clone()).unwrap_or_default();
+            let moods: Vec<(String, String)> = home.map(|h| h.moods.clone()).unwrap_or_default();
+            let genres: Vec<(String, String)> = home.map(|h| h.genres.clone()).unwrap_or_default();
+            let mut sources = Vec::new();
+            if let Some(lib) = &app.plex.sources {
+                if lib.plex { sources.push(("source=plex".into(), "Plex".into())); }
+                sources.extend(lib.sources.iter().map(|s| (format!("source={}", s.id()), s.name())));
+            }
             let pick = |kind: &'static str, items: Vec<(String, String)>, this: gpui::WeakEntity<Crate>| {
                 move |m: gpui_component::menu::PopupMenu, _: &mut Window, _: &mut Context<gpui_component::menu::PopupMenu>| {
                     // Long lists (every mood) scroll.
@@ -203,11 +205,11 @@ impl Crate {
             };
             let rating = vec![("userRating>>=8".to_string(), "≥ 4★".to_string()), ("userRating>>=10".to_string(), "5★".to_string())];
             let mut menu = menu;
-            if !sources.is_empty() { menu = menu.submenu("Source", window, cx, pick("Source", sources.clone(), this.clone())); }
-            if !genres.is_empty() { menu = menu.submenu("Genre", window, cx, pick("Genre", genres.clone(), this.clone())); }
-            if !moods.is_empty() { menu = menu.submenu("Mood", window, cx, pick("Mood", moods.clone(), this.clone())); }
+            if !sources.is_empty() { menu = menu.submenu("Source", window, cx, pick("Source", sources, this.clone())); }
+            if !genres.is_empty() { menu = menu.submenu("Genre", window, cx, pick("Genre", genres, this.clone())); }
+            if !moods.is_empty() { menu = menu.submenu("Mood", window, cx, pick("Mood", moods, this.clone())); }
             menu
-                .submenu("Decade", window, cx, pick("Decade", decades.clone(), this.clone()))
+                .submenu("Decade", window, cx, pick("Decade", decades, this.clone()))
                 .submenu("Rating", window, cx, pick("Rating", rating, this.clone()))
         });
 
@@ -549,9 +551,7 @@ impl Crate {
             menu
         });
         let this = cx.entity().downgrade();
-        let lists: Vec<(String, String)> =
-            self.home.as_ref().map(|h| h.playlists.iter().filter(|p| !p.smart).map(|p| (p.rating_key.clone(), p.title.clone())).collect()).unwrap_or_default();
-        let add = Button::new("sel-add-playlist").ghost().label("Add to playlist").dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, _| {
+        let add = Button::new("sel-add-playlist").ghost().label("Add to playlist").dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, cx| {
             let t2 = this.clone();
             menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {
                 t2.update(cx, |this, cx| {
@@ -561,16 +561,7 @@ impl Crate {
                 })
                 .ok();
             }));
-            if !lists.is_empty() {
-                menu = menu.separator();
-            }
-            for (key, title) in &lists {
-                let (key, title, this) = (key.clone(), title.clone(), this.clone());
-                menu = menu.item(PopupMenuItem::new(title.clone()).on_click(move |_, _, cx| {
-                    this.update(cx, |this, cx| this.add_selection_to_playlist(key.clone(), title.clone(), cx)).ok();
-                }));
-            }
-            menu
+            Self::playlist_destinations(this.clone(), menu, cx, Self::add_selection_to_playlist)
         });
         Some(
             div()

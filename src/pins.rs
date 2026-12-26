@@ -223,7 +223,7 @@ impl Crate {
         let live = |p: &Pin| -> Pin {
             let mut p = p.clone();
             if p.kind == PinKind::Playlist
-                && let Some(l) = self.home.as_ref().and_then(|h| h.playlists.iter().find(|l| l.rating_key == p.key))
+                && let Some(l) = self.listed_playlist(&p.key)
             {
                 p.title = l.title.clone();
                 if !l.thumb.is_empty() {
@@ -302,33 +302,31 @@ impl Crate {
     }
 
     /// The sidebar's +: your playlists, to pin or unpin.
-    pub(crate) fn pin_add_button(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn pin_add_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         use gpui_component::button::{Button, ButtonVariants as _};
         use gpui_component::menu::DropdownMenu as _;
         use gpui_component::Sizable as _;
-        let loaded = self.home.is_some();
-        let mut lists = self.home.as_ref().map(|h| h.playlists.clone()).unwrap_or_default();
-        lists.sort_by_key(|p| p.title.to_lowercase());
-        let pinned: Vec<String> = self.pins.iter().filter(|p| p.kind == PinKind::Playlist).map(|p| p.key.clone()).collect();
         let entity = cx.entity().downgrade();
-        let _ = t;
         Button::new("pin-add")
             .ghost()
             .xsmall()
             .label("+")
-            .dropdown_menu(move |menu, _, _| {
-                // Every playlist is listed: let it scroll.
+            .dropdown_menu(move |menu, _, cx| {
+                let Some(app) = entity.upgrade() else { return menu };
+                let app = app.read(cx);
                 let mut menu = menu.scrollable(true);
-                if !loaded {
+                let Some(home) = &app.home else {
                     return menu.item(PopupMenuItem::new("Playlists haven't loaded (is the server reachable?)").disabled(true));
-                }
-                if lists.is_empty() {
+                };
+                if home.playlists.is_empty() {
                     return menu.item(PopupMenuItem::new("No playlists yet").disabled(true));
                 }
-                for p in lists.iter() {
+                let mut lists: Vec<_> = home.playlists.iter().collect();
+                lists.sort_by_cached_key(|p| p.title.to_lowercase());
+                for p in lists {
                     let e = entity.clone();
                     let pin = Pin { kind: PinKind::Playlist, key: p.rating_key.clone(), title: p.title.clone(), thumb: p.thumb.clone(), mix: None, desc: String::new() };
-                    let on = pinned.contains(&p.rating_key);
+                    let on = app.is_pinned(PinKind::Playlist, &p.rating_key);
                     menu = menu.item(PopupMenuItem::new(p.title.clone()).checked(on).on_click(move |_, _, cx| {
                         e.update(cx, |this, cx| this.toggle_pin(pin.clone(), cx)).ok();
                     }));

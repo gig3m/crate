@@ -3,7 +3,7 @@
 //! uses them when present. index.json lists what's kept.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -169,7 +169,10 @@ pub struct Offline {
     pub(crate) checking: bool,
     revision: u64,
     pub job: Option<Job>,
-    pub queue: VecDeque<String>,
+    // Preserve download order while letting visible rows check membership directly.
+    pub queue: indexmap::IndexSet<String>,
+    pub(crate) total_bytes: u64,
+    has_checkable: bool,
     /// Part keys of kept tracks on this server: the only ones played locally.
     pub kept_parts: std::collections::HashSet<String>,
 }
@@ -187,7 +190,7 @@ impl Offline {
     }
 
     pub(crate) fn can_scan(&self) -> bool {
-        self.job.is_none() && self.index.albums.iter().any(KeptAlbum::can_check)
+        self.job.is_none() && self.has_checkable
     }
 
     fn apply_checks(&mut self, revision: u64, checks: Vec<(usize, FileCheck)>) -> Option<(bool, usize)> {
@@ -202,12 +205,10 @@ impl Offline {
             changed |= check.apply(album, &mut self.index.receipts);
             // Offline downloads may be waiting for Plex. Preserve that intent
             // across restarts unless the drive now has a good copy.
-            if self.queue.contains(&album.key) {
-                if album.complete {
-                    self.queue.retain(|key| key != &album.key);
-                } else {
-                    album.failed = None;
-                }
+            if album.complete {
+                self.queue.shift_remove(&album.key);
+            } else if self.queue.contains(&album.key) {
+                album.failed = None;
             }
             damaged += usize::from(!album.complete);
         }
@@ -215,6 +216,8 @@ impl Offline {
     }
 
     fn reindex(&mut self) {
+        self.total_bytes = self.index.albums.iter().map(|a| a.bytes).sum();
+        self.has_checkable = self.index.albums.iter().any(KeptAlbum::can_check);
         self.kept_parts = self.index.albums.iter().flat_map(|a| a.tracks.iter().flat_map(|t| std::iter::once(t.part_key.clone()).chain(t.prev_part.clone()))).collect();
         self.index.receipts.retain(|key, _| self.kept_parts.contains(key));
     }
@@ -472,13 +475,13 @@ impl Crate {
 
     /// Retry a failed album.
     pub(crate) fn retry_offline(&mut self, key: &str, cx: &mut Context<Self>) {
-        let busy = self.offline.queue.iter().any(|k| k == key) || self.offline.job.as_ref().is_some_and(|j| j.key == key);
+        let busy = self.offline.queue.contains(key) || self.offline.job.as_ref().is_some_and(|j| j.key == key);
         if busy {
             return;
         }
         if let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == key) {
             a.failed = None;
-            self.offline.queue.push_back(key.to_string());
+            self.offline.queue.insert(key.to_string());
             self.save_offline();
             self.pump_offline(cx);
             cx.notify();
@@ -510,7 +513,7 @@ impl Crate {
         }
         self.offline.index.albums.push(kept);
         self.save_offline();
-        self.offline.queue.push_back(album.rating_key);
+        self.offline.queue.insert(album.rating_key);
         self.pump_offline(cx);
         cx.notify();
     }
@@ -577,10 +580,7 @@ impl Crate {
         if refetch {
             a.complete = false;
             a.failed = None;
-            let key = a.key.clone();
-            if !self.offline.queue.contains(&key) {
-                self.offline.queue.push_back(key);
-            }
+            self.offline.queue.insert(a.key.clone());
         }
         let flipped_back = !orphans.is_empty() && !refetch;
         if !orphans.is_empty() {
@@ -588,9 +588,7 @@ impl Crate {
             // first, and queue the album again for anything still missing.
             if let Some(j) = self.offline.job.as_ref().filter(|j| j.key == album_key) {
                 j.cancel.store(true, Ordering::Relaxed);
-                if !self.offline.queue.iter().any(|k| k == album_key) {
-                    self.offline.queue.push_back(album_key.to_string());
-                }
+                self.offline.queue.insert(album_key.to_string());
             }
         }
         for part in orphans {
@@ -606,7 +604,6 @@ impl Crate {
             }
         }
         if changed {
-            self.offline.reindex();
             self.save_offline();
         }
         if refetch {
@@ -636,7 +633,7 @@ impl Crate {
         if let Some(j) = self.offline.job.as_ref().filter(|j| j.key == key) {
             j.cancel.store(true, Ordering::Relaxed);
         }
-        self.offline.queue.retain(|k| k != key);
+        self.offline.queue.shift_remove(key);
         if let Some(pos) = self.offline.index.albums.iter().position(|a| a.key == key) {
             let a = self.offline.index.albums.remove(pos);
             // Keep files another kept album still uses (the same part in a compilation).
@@ -657,7 +654,7 @@ impl Crate {
             return;
         }
         let Some(pos) = self.offline.queue.iter().position(|k| self.plex.can_download(k)) else { return };
-        let key = self.offline.queue.remove(pos).unwrap();
+        let key = self.offline.queue.shift_remove_index(pos).unwrap();
         let Some(album) = self.offline.index.get(&key).cloned() else { return self.pump_offline(cx) };
         let job = Job {
             key: key.clone(),
@@ -778,6 +775,28 @@ mod tests {
     fn kept() -> Index {
         serde_json::from_str(r#"{"albums":[{"key":"a","title":"Album","artist":"Artist","thumb":"","complete":true,
             "bytes":9,"tracks":[{"rating_key":"r","part_key":"/library/parts/1/a.flac","title":"Song"}]}]}"#).unwrap()
+    }
+
+    #[test]
+    fn offline_summary_follows_the_index_and_queue_order_survives_retries() {
+        let mut index = kept();
+        let mut a = index.albums.pop().unwrap();
+        a.complete = false;
+        a.bytes = 37;
+        for key in ["a", "b", "c"] {
+            a.key = key.into();
+            index.albums.push(a.clone());
+        }
+        let mut offline = Offline::from_index(index);
+        assert_eq!(offline.total_bytes, 111);
+        assert!(offline.can_scan());
+        assert!(!offline.queue.insert("b".into()));
+        assert_eq!(offline.queue.shift_remove_index(1).as_deref(), Some("b"));
+        assert_eq!(offline.queue.iter().map(String::as_str).collect::<Vec<_>>(), ["a", "c"]);
+        offline.index.albums.clear();
+        offline.reindex();
+        assert_eq!(offline.total_bytes, 0);
+        assert!(!offline.can_scan());
     }
 
     #[test]

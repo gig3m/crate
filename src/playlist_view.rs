@@ -29,6 +29,17 @@ pub(crate) struct PlJob {
     pub title: String,
 }
 
+/// Find the predecessor in the final order before committing an optimistic
+/// move. Moving down shifts the destination row up one slot. Plex treats
+/// after=0 as a move to the top, so an unknown predecessor must block the edit.
+fn move_after(ids: &[u64], from: usize, to: usize) -> Result<Option<u64>, &'static str> {
+    let after = if from < to { Some(ids[to]) } else { to.checked_sub(1).map(|i| ids[i]) };
+    if after == Some(0) {
+        return Err("Can't move a track after a playlist entry with no ID");
+    }
+    Ok(after)
+}
+
 /// What a dragged playlist row carries.
 #[derive(Clone)]
 struct RowDrag {
@@ -172,7 +183,7 @@ impl Crate {
     fn remove_playlist_item(&mut self, key: String, item_id: u64, title: String, cx: &mut Context<Self>) {
         // Off the page at once (no double removes); Plex gets it in turn.
         if let View::Playlist { key: cur, detail: Some(d), .. } = &mut self.view
-            && *cur == key
+            && *cur == key && !d.smart && item_id != 0
             && let Some(pos) = d.item_ids.iter().position(|&x| x == item_id)
         {
             let d = Arc::make_mut(d);
@@ -199,7 +210,7 @@ impl Crate {
     /// Move a regular playlist's item to row `to` of the order on screen.
     fn move_playlist_item(&mut self, key: String, item: u64, to: usize, cx: &mut Context<Self>) {
         let View::Playlist { key: cur, detail: Some(d), .. } = &mut self.view else { return };
-        if *cur != key || d.smart {
+        if *cur != key || d.smart || item == 0 {
             return;
         }
         let Some(from) = d.item_ids.iter().position(|&x| x == item) else { return };
@@ -207,13 +218,20 @@ impl Crate {
         if from == to {
             return;
         }
+        let after = match move_after(&d.item_ids, from, to) {
+            Ok(after) => after,
+            Err(message) => {
+                self.say(message);
+                cx.notify();
+                return;
+            }
+        };
         let d = Arc::make_mut(d);
         let id = d.item_ids.remove(from);
         let tr = d.tracks.remove(from);
         d.item_ids.insert(to, id);
         let title = tr.title.clone();
         d.tracks.insert(to, tr);
-        let after = to.checked_sub(1).map(|p| d.item_ids[p]);
         self.queue_playlist_op(PlJob { key, op: PlOp::Move { item, after }, title }, cx);
         cx.notify();
     }
@@ -444,7 +462,7 @@ impl Crate {
     pub(crate) fn playlist_view(&self, key: &str, title: &str, detail: Option<&PlaylistDetail>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         // While loading, the sidebar's entry gives the cover and count.
         let title = detail.map(|d| d.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(title);
-        let listed = self.home.as_ref().and_then(|h| h.playlists.iter().find(|p| p.rating_key == key)).cloned();
+        let listed = self.listed_playlist(key).cloned();
         let thumb = detail.map(|d| d.thumb.clone()).or(listed.as_ref().map(|p| p.thumb.clone())).unwrap_or_default();
         let smart = detail.map(|d| d.smart).or(listed.as_ref().map(|p| p.smart)).unwrap_or(false);
         let field = mix(t.surface, t.discovery, 0.12);
@@ -887,5 +905,21 @@ impl Crate {
                     .child(list),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_after;
+
+    #[test]
+    fn moves_require_a_known_predecessor_or_the_top() {
+        let ids = [41, 42, 43, 44];
+        assert_eq!(move_after(&ids, 0, 3), Ok(Some(44)));
+        assert_eq!(move_after(&ids, 3, 1), Ok(Some(41)));
+        assert_eq!(move_after(&ids, 3, 0), Ok(None));
+        assert!(move_after(&[41, 43, 0], 0, 2).is_err());
+        assert!(move_after(&[0, 41, 43], 2, 1).is_err());
+        assert_eq!(move_after(&[0, 41, 43], 2, 0), Ok(None));
     }
 }

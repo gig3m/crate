@@ -142,8 +142,16 @@ fn number_or_string<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<i64>,D::
     Ok(n.as_i64().or_else(||n.as_str()?.parse().ok()))
 }
 
+// Plex playlist edits require a numeric occurrence ID. Missing or malformed
+// IDs still allow playback but must never be used to edit a row.
+fn playlist_item_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64().unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Meta {
+    #[serde(rename = "playlistItemID", default, deserialize_with = "playlist_item_id")]
+    playlist_item: u64,
     #[serde(rename = "addedAt", default, deserialize_with = "number_or_string")]
     added_at: Option<i64>,
     #[serde(rename = "ratingKey", default)]
@@ -205,7 +213,7 @@ impl Meta {
     }
 
     fn into_track(self) -> Option<Track> {
-        let part_key = self.media.first()?.part.first()?.key.clone();
+        let part_key = self.media.into_iter().next()?.part.into_iter().next()?.key;
         Some(Track {
             rating_key: self.rating_key,
             title: self.title,
@@ -216,7 +224,7 @@ impl Meta {
             album_key: self.parent_rating_key,
             album_title: self.parent_title,
             thumb: self.parent_thumb.unwrap_or_default(),
-            playlist_item: 0,
+            playlist_item: self.playlist_item,
             track_no: self.index.unwrap_or(0),
             disc: self.parent_index.unwrap_or(0),
             rating: self.user_rating,

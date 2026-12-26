@@ -232,6 +232,8 @@ impl Crate {
                             "bottom" => {
                                 if matches!(this.view, View::Mix { .. }) {
                                     this.mix_scroll.scroll_to_end();
+                                } else if matches!(this.view, View::Soon("playlists" | "offline" | "tracks" | "history")) {
+                                    this.page_list_scroll.scroll_to_bottom();
                                 } else {
                                     this.page_scroll.scroll_to_bottom();
                                 }

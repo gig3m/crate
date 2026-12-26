@@ -81,12 +81,6 @@ impl Crate {
                 })
                 .detach();
             }
-            "playlists" => {
-                let thumbs: Vec<String> = self.home.as_ref().map(|h| h.playlists.iter().map(|p| p.thumb.clone()).collect()).unwrap_or_default();
-                for th in thumbs {
-                    self.request_thumb(&th);
-                }
-            }
             _ => {}
         }
     }
@@ -264,62 +258,64 @@ impl Crate {
     }
 
     pub(crate) fn playlists_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let lists = self.home.as_ref().map(|h| h.playlists.clone()).unwrap_or_default();
-        let w = self.card_w;
-        let cards: Vec<_> = lists
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let cover = self.cover_image(&p.thumb, "", w, 8.0).into_any_element();
-                let (k, n) = (p.rating_key.clone(), p.title.clone());
-                div()
-                    .id(("plist", i))
-                    .w(px(w))
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .cursor_pointer()
-                    .child(cover)
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).truncate().child(p.title.clone()))
-                    .child(
+        let n = self.playlists().len();
+        let cols = self.cols.max(1);
+        let rows = uniform_list(
+            "playlists",
+            n.div_ceil(cols),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let t = &this.theme;
+                let w = this.card_w;
+                let lists = this.playlists();
+                range.map(|r| {
+                    let cards = lists.iter().skip(r * cols).take(cols).map(|p| {
+                        this.request_thumb(&p.thumb);
+                        let cover = this.cover_image(&p.thumb, "", w, 8.0).into_any_element();
+                        let (k, n) = (p.rating_key.clone(), p.title.clone());
                         div()
-                            .font_family(MONO)
-                            .text_size(px(11.0))
-                            .text_color(rgb(t.muted))
-                            .child(format!("{}{} tracks", if p.smart { "smart · " } else { "" }, p.count)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_playlist(k.clone(), n.clone(), cx)))
-            })
-            .collect();
-        div()
-            .id("playlists")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll)
-            .flex()
-            .flex_col()
-            .child(title("Playlists", format!("{} playlists · click to open", lists.len()), t))
-            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().flex_wrap().gap_x(px(GRID_GAP_X)).gap_y(px(22.0)).children(cards))
+                            .id(gpui::SharedString::from(format!("plist-{k}")))
+                            .w(px(w))
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .child(cover)
+                            .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).truncate().child(p.title.clone()))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.muted))
+                                    .child(format!("{}{} tracks", if p.smart { "smart · " } else { "" }, p.count)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_playlist(k.clone(), n.clone(), cx)))
+                    });
+                    div().h(px(this.row_h() + 4.0)).pl(px(PAD_X)).flex().gap(px(GRID_GAP_X)).children(cards)
+                }).collect::<Vec<_>>()
+            }),
+        ).track_scroll(&self.page_list_scroll).flex_1();
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(title("Playlists", format!("{n} playlists · click to open"), t))
+            .child(rows)
             .into_any_element()
     }
 
     pub(crate) fn offline_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::offline::fmt_bytes;
         let albums = &self.offline.index.albums;
-        let total: u64 = albums.iter().map(|a| a.bytes).sum();
-        let rows: Vec<_> = albums
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
+        let total = self.offline.total_bytes;
+        let rows = uniform_list("offline", albums.len(), cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+            let t = &this.theme;
+            range.filter_map(|i| this.offline.index.albums.get(i)).map(|a| {
+                this.request_thumb(&a.thumb);
                 let size = a.bytes;
                 let title = a.title.clone();
-                let job = self.offline.job.as_ref().filter(|j| j.key == a.key);
-                let queued = self.offline.queue.contains(&a.key);
+                let job = this.offline.job.as_ref().filter(|j| j.key == a.key);
+                let queued = this.offline.queue.contains(&a.key);
                 let state = match job {
                     Some(j) => format!("downloading {}/{}", j.done_tracks, j.total_tracks),
                     None if a.complete => format!("{} tracks · {}", a.tracks.len(), fmt_bytes(size)),
-                    None if queued && !self.plex.can_download(&a.key) => "waiting for server".into(),
+                    None if queued && !this.plex.can_download(&a.key) => "waiting for server".into(),
                     None if queued => "queued".into(),
                     None => a.failed.clone().map(|f| format!("failed: {f}")).unwrap_or_else(|| "download failed".into()),
                 };
@@ -328,18 +324,19 @@ impl Crate {
                 let open_key = a.key.clone();
                 let key = a.key.clone();
                 div()
-                    .id(("kept", i))
+                    .id(gpui::SharedString::from(format!("kept-{}", a.key)))
                     .h(px(64.0))
+                    .w_full()
                     .px(px(12.0))
                     .flex()
                     .items_center()
                     .gap(px(14.0))
                     .rounded(px(8.0))
                     .hover(|d| d.bg(rgb(t.raised)))
-                    .child(self.cover_or_mark(&a.thumb, &a.key, 48.0, 4.0))
+                    .child(this.cover_or_mark(&a.thumb, &a.key, 48.0, 4.0))
                     .child(
                         div()
-                            .id(("kept-open", i))
+                            .id("kept-open")
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -372,7 +369,7 @@ impl Crate {
                     .when(can_retry, |d| {
                         d.child(
                             div()
-                                .id(("kept-retry", i))
+                                .id("kept-retry")
                                 .px(px(10.0))
                                 .h(px(28.0))
                                 .flex()
@@ -390,7 +387,7 @@ impl Crate {
                     })
                     .child(
                         div()
-                            .id(("kept-rm", i))
+                            .id("kept-rm")
                             .px(px(10.0))
                             .h(px(28.0))
                             .flex()
@@ -405,19 +402,16 @@ impl Crate {
                             .child("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| this.remove_offline(&key, cx))),
                     )
-            })
-            .collect();
+            }).collect::<Vec<_>>()
+        }))
+        .track_scroll(&self.page_list_scroll)
+        .px(px(PAD_X))
+        .pb(px(40.0))
+        .flex_1();
         let n = albums.len();
         let checking = self.offline.checking;
         let can_check = self.offline.can_scan();
-        div()
-            .id("offline")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll)
-            .flex()
-            .flex_col()
+        div().flex_1().min_h_0().flex().flex_col()
             .child(title("Offline", format!("{n} albums · {} on disk", fmt_bytes(total)), t)
                 .when(checking || can_check, |d| d.child(
                     div()
@@ -442,7 +436,7 @@ impl Crate {
                         .child("Albums you keep offline play from this computer, even without the server. Use the download button on an album page."),
                 )
             })
-            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().flex_col().children(rows))
+            .child(rows)
             .into_any_element()
     }
 
