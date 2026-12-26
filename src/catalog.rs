@@ -331,7 +331,7 @@ impl Crate {
                                 this.sonic.from = Some(mk(f));
                                 this.sonic.to = Some(mk(t));
                                 this.open_sonic(cx);
-                                this.compute_sonic_path_pub(cx);
+                                this.compute_sonic_path(cx);
                             }
                             if let Ok(k) = std::env::var("CRATE_SONIC_ALBUM")
                                 && let Some(a) = this.catalog.albums.iter().find(|a| a.rating_key == k).cloned()

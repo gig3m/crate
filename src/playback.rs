@@ -24,6 +24,8 @@ pub(crate) struct Now {
     /// "playlist:<key>" when a playlist is.
     pub(crate) context_key: Option<String>,
     pub(crate) tracks: Vec<Track>,
+    /// Queue page only. Elapsed time changes much more often than the tail.
+    upcoming_ms: std::cell::Cell<Option<(usize, u64)>>,
     /// index -> leveling gain the decoder applied, from engine TrackStarted events.
     pub(crate) level: HashMap<usize, f32>,
     /// index -> (source rate, bits), from engine TrackStarted events.
@@ -54,17 +56,40 @@ pub(crate) struct Now {
     pub(crate) engine_end: usize,
     /// Identifies this queue so late replies (radio refills) can't land on another.
     pub(crate) queue_id: u64,
+    /// Invalidates drags and clicks whose row indices may have changed.
+    edit_seq: u64,
     /// The user stopped, or the engine failed: don't continue on our own.
     pub(crate) stopped: bool,
     pub(crate) timeline: reporting::Timeline,
-    /// Rating keys in the order the queue started, to undo shuffle.
-    pub(crate) orig_order: Vec<String>,
+    /// Current track indices in the original order, always a permutation.
+    pub(crate) orig_order: Vec<usize>,
     /// The queue index whose start failed (an Audio error): Play moves past
     /// it instead of retrying it forever.
     failed_at: Option<usize>,
 }
 
 impl Now {
+    pub(crate) fn queue_version(&self) -> (u64, u64) {
+        (self.queue_id, self.edit_seq)
+    }
+
+    fn tracks_changed(&mut self) {
+        self.edit_seq += 1;
+        self.upcoming_ms.set(None);
+    }
+
+    pub(crate) fn remaining_ms(&self) -> u64 {
+        let upcoming = match self.upcoming_ms.get() {
+            Some((idx, ms)) if idx == self.idx => ms,
+            _ => {
+                let ms = self.tracks[self.idx + 1..].iter().map(|t| t.duration_ms).sum();
+                self.upcoming_ms.set(Some((self.idx, ms)));
+                ms
+            }
+        };
+        upcoming + self.tracks[self.idx].duration_ms.saturating_sub(self.elapsed_ms)
+    }
+
     fn cover_window(&self) -> &[Track] {
         let remaining = &self.tracks[self.idx..];
         &remaining[..remaining.len().min(1 + UP_NEXT)]
@@ -79,7 +104,7 @@ impl Now {
         idx: usize,
         elapsed_ms: u64,
         refill: Option<String>,
-        orig_order: Vec<String>,
+        orig_order: Vec<usize>,
         queue_id: u64,
     ) -> Self {
         Self {
@@ -92,11 +117,12 @@ impl Now {
         }
     }
 
-    fn new(context: String, context_key: Option<String>, tracks: Vec<Track>, idx: usize, orig_order: Vec<String>, queue_id: u64) -> Self {
+    fn new(context: String, context_key: Option<String>, tracks: Vec<Track>, idx: usize, orig_order: Vec<usize>, queue_id: u64) -> Self {
         Now {
             context,
             context_key,
             tracks,
+            upcoming_ms: Default::default(),
             formats: HashMap::new(),
             transcoded: HashMap::new(),
             local_played: Default::default(),
@@ -116,6 +142,7 @@ impl Now {
             refilling: false,
             engine_end: 0,
             queue_id,
+            edit_seq: 0,
             stopped: false,
             timeline: reporting::Timeline::default(),
             orig_order,
@@ -124,7 +151,23 @@ impl Now {
     }
 }
 
+/// Keep the first occurrence of each new station pick, even if the same
+/// response contains it more than once. Existing queue keys stay borrowed.
+pub(crate) fn append_radio(queue: &mut Vec<Track>, batch: Vec<Track>) {
+    let mut seen: HashSet<&str> = queue.iter().map(|t| t.rating_key.as_str()).collect();
+    let keep: Vec<bool> = batch.iter().map(|t| seen.insert(&t.rating_key)).collect();
+    queue.extend(batch.into_iter().zip(keep).filter_map(|(track, keep)| keep.then_some(track)));
+}
+
 impl Crate {
+    /// Called once after an accepted edit, including radio refills.
+    pub(crate) fn queue_changed(&mut self) {
+        if let Some(now) = &mut self.playback.now {
+            now.tracks_changed();
+        }
+        self.request_queue_art();
+    }
+
     /// Keep the current track first, even when restoring halfway through
     /// a long queue. The queue and mix lists request other rows on sight.
     pub(crate) fn request_queue_art(&self) {
@@ -212,14 +255,14 @@ impl Crate {
             self.playback.play_note = None;
         }
         self.report_stop();
-        let orig_order: Vec<String> = tracks.iter().map(|t| t.rating_key.clone()).collect();
-        let mut tracks = tracks;
+        let orig_order = (0..tracks.len()).collect();
+        let mut now = Now::new(context, context_key, tracks, start, orig_order, self.playback.queue_seq);
         if self.playback.shuffle {
-            crate::shuffle(&mut tracks[start + 1..]);
+            now.reorder(start + 1, true);
         }
         // Wait only for the tracks about to play. Earlier ones fill in behind.
-        let missing = self.missing_gains(&tracks[start..(start + 50).min(tracks.len())], 0);
-        self.playback.now = Some(Now::new(context, context_key, tracks, start, orig_order, self.playback.queue_seq));
+        let missing = self.missing_gains(&now.tracks[start..(start + 50).min(now.tracks.len())], 0);
+        self.playback.now = Some(now);
         self.request_queue_art();
         if missing.is_empty() {
             self.play_from(start, 0, cx);
@@ -676,9 +719,9 @@ impl Crate {
         self.guest_dj_tick(cx);
         let Some(now) = self.playback.now.as_mut() else { return false };
         // Radio: fetch the next window when two tracks from the end.
-        if let Some(key) = now.refill.clone()
-            && !now.refilling
+        if !now.refilling
             && now.idx.max(now.skipped_to) + 2 >= now.tracks.len()
+            && let Some(key) = now.refill.clone()
         {
             now.refilling = true;
             let qid = now.queue_id;
@@ -695,9 +738,9 @@ impl Crate {
                     }
                     match res {
                         Ok(Ok(more)) => {
-                            let have: HashSet<String> = now.tracks.iter().map(|t| t.rating_key.clone()).collect();
-                            let more: Vec<Track> = more.into_iter().filter(|t| !have.contains(&t.rating_key)).collect();
-                            if more.is_empty() {
+                            let start = now.tracks.len();
+                            append_radio(&mut now.tracks, more);
+                            if now.tracks.len() == start {
                                 now.refill = None; // station ran dry
                                 // The engine may already have finished: repeat-all wraps now.
                                 if now.finished && !now.stopped {
@@ -706,23 +749,24 @@ impl Crate {
                                 cx.notify();
                                 return;
                             }
-                            now.tracks.extend(more.iter().cloned());
-                            now.orig_order.extend(more.iter().map(|t| t.rating_key.clone()));
+                            now.orig_order.extend(start..now.tracks.len());
                             // Gapless: hand them to the running engine (unless it already finished,
                             // or repeat-one keeps it to the current track).
                             if this.playback.repeat != queue::Repeat::One
                                 && let Some(e) = this.playback.engine.as_ref()
                                 && let Some(n) = this.playback.now.as_ref()
-                                && n.engine_end == n.tracks.len() - more.len()
+                                && n.engine_end == start
                                 && this.playback.stop_after.is_none_or(|s| n.engine_end <= s)
-                                && e.append(this.sources(&more, n.tracks.len().checked_sub(more.len() + 1).and_then(|p| n.tracks.get(p))))
-                                && let Some(n) = this.playback.now.as_mut()
+                                && e.append(this.sources(&n.tracks[start..], n.tracks.get(start - 1)))
                             {
-                                n.engine_end = n.tracks.len();
                                 // Appended at unity if their loudness isn't known yet; retune once it is.
-                                this.fetch_gains(this.missing_gains(&more, 0), cx);
+                                let missing = this.missing_gains(&n.tracks[start..], 0);
+                                if let Some(n) = this.playback.now.as_mut() {
+                                    n.engine_end = n.tracks.len();
+                                }
+                                this.fetch_gains(missing, cx);
                             }
-                            this.request_queue_art();
+                            this.queue_changed();
                             // The engine already ran out while we fetched: continue now.
                             if let Some(n) = this.playback.now.as_ref()
                                 && n.finished
@@ -836,7 +880,7 @@ mod tests {
     #[test]
     fn cover_window_tracks_seeks_reordering_and_the_end_of_the_queue() {
         let tracks = (0..500).map(|i| Track { thumb: i.to_string(), ..Default::default() }).collect();
-        let mut now = Now::restored(String::new(), None, tracks, 250, 0, None, vec![], 1);
+        let mut now = Now::restored(String::new(), None, tracks, 250, 0, None, (0..500).collect(), 1);
         let covers = |n: &Now| n.cover_window().iter().map(|t| t.thumb.clone()).collect::<Vec<_>>();
         assert_eq!(covers(&now), (250..260).map(|i| i.to_string()).collect::<Vec<_>>());
         now.idx += 1;
@@ -845,6 +889,39 @@ mod tests {
         assert_eq!(covers(&now).last().unwrap(), "260");
         now.idx = 499;
         assert_eq!(covers(&now), ["499"]);
+    }
+
+    #[test]
+    fn radio_filters_existing_and_repeated_picks_in_station_order() {
+        let tracks = |keys: &[&str]| keys.iter().map(|k| Track { rating_key: k.to_string(), ..Default::default() }).collect();
+        let mut queue = tracks(&["a", "a"]);
+        append_radio(&mut queue, tracks(&["b", "a", "c", "b"]));
+        append_radio(&mut queue, tracks(&["a", "c"]));
+        assert_eq!(queue.iter().map(|t| t.rating_key.as_str()).collect::<Vec<_>>(), ["a", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn remaining_time_counts_the_tail_even_after_seeking_past_the_current_track() {
+        let tracks = [100, 200, 300].map(|duration_ms| Track { duration_ms, ..Default::default() });
+        let mut now = Now::restored(String::new(), None, tracks.into(), 0, 80, None, vec![0, 1, 2], 1);
+        assert_eq!(now.remaining_ms(), 520);
+        now.elapsed_ms = 120;
+        assert_eq!(now.remaining_ms(), 500);
+        now.idx = 1;
+        assert_eq!(now.remaining_ms(), 380);
+    }
+
+    #[test]
+    fn inserting_during_a_drag_invalidates_the_row_and_running_time() {
+        let tracks = ["x", "a", "a", "b"].map(|k| Track { rating_key: k.into(), duration_ms: 100, ..Default::default() });
+        let mut now = Now::restored(String::new(), None, tracks.into(), 0, 0, None, (0..4).collect(), 1);
+        let dragged = now.queue_version();
+        assert_eq!(now.remaining_ms(), 400);
+        now.tracks.insert(1, Track { rating_key: "y".into(), duration_ms: 200, ..Default::default() });
+        now.tracks_changed();
+        assert_eq!(now.tracks[2].rating_key, "a");
+        assert_ne!(now.queue_version(), dragged);
+        assert_eq!(now.remaining_ms(), 600);
     }
 
     #[test]

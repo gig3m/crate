@@ -170,11 +170,7 @@ impl Crate {
         }
     }
 
-    pub(crate) fn compute_sonic_path_pub(&mut self, cx: &mut Context<Self>) {
-        self.compute_sonic_path(cx);
-    }
-
-    fn compute_sonic_path(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn compute_sonic_path(&mut self, cx: &mut Context<Self>) {
         self.compute_sonic_path_inner(false, cx);
     }
 

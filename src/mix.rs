@@ -180,11 +180,7 @@ impl Crate {
                     None => c.play_queue(&key).await.map(|(_, t)| t)?,
                 };
                 let before = out.len();
-                for t in more {
-                    if !out.iter().any(|o| o.rating_key == t.rating_key) {
-                        out.push(t);
-                    }
-                }
+                crate::playback::append_radio(&mut out, more);
                 if out.len() >= RADIO_BATCH || out.len() == before {
                     break;
                 }
@@ -269,9 +265,13 @@ impl Crate {
         }
     }
 
-    /// Save these tracks as a new regular playlist (the naming bar opens
-    /// with `title`).
-    pub(crate) fn save_tracks_as_playlist(&mut self, tracks: &[Track], title: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    /// Snapshot only the keys needed by the naming bar. A playing mix
+    /// includes radio refills and any edits made on the queue page.
+    pub(crate) fn save_as_playlist(&mut self, mix: Option<&str>, title: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let tracks = match mix {
+            Some(id) => self.mix_tracks(id),
+            None => self.playback.now.as_ref().map(|n| n.tracks.as_slice()).unwrap_or_default(),
+        };
         let keys: Vec<String> = tracks.iter().map(|t| t.rating_key.clone()).collect();
         if keys.is_empty() {
             return;
@@ -432,8 +432,7 @@ impl Crate {
             ))
             .when(has, |d| {
                 d.child(pill("mix-save", "Save as playlist").on_click(cx.listener(move |this, _, window, cx| {
-                    let tracks = this.mix_tracks(&id2).to_vec();
-                    this.save_tracks_as_playlist(&tracks, save_title.clone(), window, cx);
+                    this.save_as_playlist(Some(&id2), save_title.clone(), window, cx);
                 })))
             })
             .when(!playing_here && (has || p.error.is_some()), |d| {

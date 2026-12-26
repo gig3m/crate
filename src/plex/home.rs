@@ -8,8 +8,7 @@ pub struct HubItem {
     pub title: String,
     pub subtitle: String,
     pub thumb: String,
-    /// Plex key (a station's play URL, an album's children); used once stations play.
-    #[allow(dead_code)]
+    /// Plex key (a station's play URL, an album's children).
     pub key: String,
     /// Short format for Recently Added cards ("24/96", "FLAC", "DSD64"); empty when unknown.
     pub format: String,
@@ -17,7 +16,6 @@ pub struct HubItem {
 
 #[derive(Clone, Debug)]
 pub struct HubRow {
-    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     /// "album" | "artist" | "station"

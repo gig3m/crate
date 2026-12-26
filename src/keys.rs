@@ -43,9 +43,8 @@ impl Crate {
                 let (Some(body), view) = (self.page_scroll.bounds_for_item(2), self.page_scroll.bounds()) else { return 0 };
                 let above: f32 = (view.top() - body.top()).into();
                 // The first row whose top is on screen.
-                let headers = self.album_tracks().map(|t| crate::album::disc_headers(&t)).unwrap_or_default();
-                let n = headers.len();
-                (0..n).find(|&i| track_y(&headers, i) >= above - 0.5).unwrap_or(n.saturating_sub(1))
+                let headers = self.album_tracks().map(crate::album::disc_headers).unwrap_or_default();
+                track_positions(&headers).position(|y| y >= above - 0.5).unwrap_or(headers.len().saturating_sub(1))
             }
             _ => 0,
         }
@@ -79,8 +78,9 @@ impl Crate {
     fn reveal_track(&self, i: usize) {
         // Children of the album scroll: header, actions, body (table + aside).
         let (Some(body), view) = (self.page_scroll.bounds_for_item(2), self.page_scroll.bounds()) else { return };
-        let headers = self.album_tracks().map(|t| crate::album::disc_headers(&t)).unwrap_or_default();
-        let top = body.top() + px(track_y(&headers, i));
+        let headers = self.album_tracks().map(crate::album::disc_headers).unwrap_or_default();
+        let Some(y) = track_positions(&headers).nth(i) else { return };
+        let top = body.top() + px(y);
         let bottom = top + px(TRACK_ROW_H);
         let mut off = self.page_scroll.offset();
         let margin = px(12.0);
@@ -171,9 +171,31 @@ impl Crate {
     }
 }
 
-/// Track row `i`'s top below the album body's top, counting the DISC
-/// headers above it (`headers` from album::disc_headers).
-fn track_y(headers: &[bool], i: usize) -> f32 {
-    let above = headers.iter().take(i + 1).filter(|h| **h).count();
-    TRACK_HEAD_H + TRACK_ROW_H * i as f32 + DISC_HEAD_H * above as f32
+/// Row tops below the album body, counting each disc heading once.
+fn track_positions(headers: &[bool]) -> impl Iterator<Item = f32> {
+    let mut y = TRACK_HEAD_H;
+    headers.iter().map(move |&header| {
+        if header {
+            y += DISC_HEAD_H;
+        }
+        let top = y;
+        y += TRACK_ROW_H;
+        top
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plex::Track;
+
+    #[test]
+    fn cursor_positions_include_headers_only_for_multi_disc_albums() {
+        let positions = |discs: &[u32]| {
+            let tracks: Vec<_> = discs.iter().map(|&disc| Track { disc, ..Default::default() }).collect();
+            track_positions(&crate::album::disc_headers(&tracks)).collect::<Vec<_>>()
+        };
+        assert_eq!(positions(&[0, 1]), [25.0, 77.0]);
+        assert_eq!(positions(&[0, 1, 2, 2]), [61.0, 113.0, 201.0, 253.0]);
+    }
 }

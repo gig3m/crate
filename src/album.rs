@@ -159,16 +159,16 @@ impl Crate {
         .detach();
     }
 
-    pub(crate) fn album_tracks(&self) -> Option<Vec<Track>> {
+    pub(crate) fn album_tracks(&self) -> Option<&[Track]> {
         match &self.view {
-            View::Album { tracks: Some(tr), .. } => Some(tr.clone()),
+            View::Album { tracks: Some(tr), .. } => Some(tr),
             _ => None,
         }
     }
 
-    pub(crate) fn album_view(&self, ix: usize, tracks: Option<&Vec<Track>>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn album_view(&self, ix: usize, tracks: Option<&[Track]>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(album) = self.album(ix).cloned() else { return div().into_any_element() };
-        let detail = self.album_detail.get(&album.rating_key).cloned().flatten();
+        let detail = self.album_detail.get(&album.rating_key).and_then(Option::as_ref);
         let playing_here = self.playback.now.as_ref().filter(|n| n.context_key.as_deref() == Some(album.rating_key.as_str())).map(|n| n.idx);
 
         // Header: an ambient field from the cover's UltraBlur colors.
@@ -297,12 +297,13 @@ impl Crate {
                             this.playback.play_intent += 1;
                             this.transport(crate::mpris::Transport::PlayPause, cx);
                         } else if let Some(tr) = this.album_tracks() {
-                            this.play_tracks(a1.clone(), tr, 0, cx);
+                            this.play_tracks(a1.clone(), tr.to_vec(), 0, cx);
                         }
                     })),
             )
             .child(circle("album-shuffle", "shuffle", t.text).when(tracks.is_none(), |d| d.opacity(0.5).cursor_default()).on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(mut tr) = this.album_tracks() {
+                if let Some(tr) = this.album_tracks() {
+                    let mut tr = tr.to_vec();
                     crate::shuffle(&mut tr);
                     this.start_queue(format!("{} (shuffled)", a2.title), None, tr, 0, cx);
                 }
@@ -337,7 +338,7 @@ impl Crate {
             ))
             .when(!crate::providers::local_key(&album.rating_key), |d| d.child({
                 // Keep offline: green when kept, progress while downloading.
-                let kept = self.offline.index.get(&album.rating_key).cloned();
+                let kept = self.offline.index.get(&album.rating_key);
                 let job = self.offline.job.as_ref().filter(|j| j.key == album.rating_key);
                 let color = match &kept {
                     Some(k) if k.complete => t.healthy,
@@ -351,7 +352,7 @@ impl Crate {
                     .gap(px(8.0))
                     .child(circle("album-offline", "offline", color).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tr) = this.album_tracks() {
-                            this.toggle_offline(a3.clone(), tr, cx);
+                            this.toggle_offline(a3.clone(), tr.to_vec(), cx);
                         }
                     })))
                     .when_some(job.map(|j| (j.done_tracks, j.total_tracks, j.bytes.load(std::sync::atomic::Ordering::Relaxed))), |d, (dn, tot, b)| {
@@ -403,7 +404,7 @@ impl Crate {
             .child(div().w(px(56.0)).flex().justify_end().child("PLAYS"))
             .child(div().w(px(64.0)).flex().justify_end().child("TIME"));
         // Multi-disc albums get a header per disc.
-        let headers = tracks.map(|v| disc_headers(v)).unwrap_or_default();
+        let headers = tracks.map(disc_headers).unwrap_or_default();
         let rows: Vec<gpui::AnyElement> = tracks
             .map(|v| {
                 v.iter()
@@ -498,7 +499,7 @@ impl Crate {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(tr) = this.album_tracks() {
-                                    this.play_tracks(album.clone(), tr, i, cx);
+                                    this.play_tracks(album.clone(), tr.to_vec(), i, cx);
                                 }
                             }));
                         header.into_iter().chain(std::iter::once(row.into_any_element()))
@@ -680,10 +681,7 @@ const EDITION_FILLER: [&str; 12] = ["the", "and", "with", "track", "tracks", "us
 /// only; a missing disc number counts as disc 1).
 pub(crate) fn disc_headers(tracks: &[Track]) -> Vec<bool> {
     let disc = |t: &Track| t.disc.max(1);
-    let mut d: Vec<u32> = tracks.iter().map(disc).collect();
-    d.sort_unstable();
-    d.dedup();
-    if d.len() < 2 {
+    if !tracks.windows(2).any(|pair| disc(&pair[0]) != disc(&pair[1])) {
         return vec![false; tracks.len()];
     }
     tracks.iter().enumerate().map(|(i, t)| i == 0 || disc(&tracks[i - 1]) != disc(t)).collect()

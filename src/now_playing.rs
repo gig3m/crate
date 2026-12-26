@@ -161,8 +161,7 @@ impl Crate {
                         .text_color(white(0.8))
                         .child("Save as playlist")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let tracks = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
-                            this.save_tracks_as_playlist(&tracks, title.clone(), window, cx);
+                            this.save_as_playlist(None, title.clone(), window, cx);
                         })),
                 )
             })

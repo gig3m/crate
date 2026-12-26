@@ -11,9 +11,7 @@ use crate::{Crate, PAD_X, View, fmt_ms, icons, shell::MONO, theme::Theme};
 #[derive(Clone)]
 pub(crate) struct QueueDrag {
     from: usize,
-    /// The dragged track, found again on drop (the queue may have shifted).
-    key: String,
-    queue_id: u64,
+    version: (u64, u64),
     /// Where the pointer was when the drag began (GPUI starts it 2px from
     /// the press), to tell a wobbled click from a drag that came back.
     start: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
@@ -51,25 +49,40 @@ impl gpui::Render for QueueGhost {
 }
 
 /// One line of the list: a section heading or a queue index.
-#[derive(Clone, Copy)]
+#[derive(Debug, PartialEq, Eq)]
 enum Entry {
     Head(&'static str),
     Track(usize),
 }
 
-fn entries(idx: usize, len: usize) -> Vec<Entry> {
-    let mut v = Vec::with_capacity(len + 3);
-    if idx > 0 {
-        v.push(Entry::Head("PLAYED"));
-        v.extend((0..idx).map(Entry::Track));
+/// GPUI requests a window of rows, including up to three section headings.
+struct QueueRows {
+    current: usize,
+    len: usize,
+}
+
+impl QueueRows {
+    fn count(&self) -> usize {
+        self.len + 1 + usize::from(self.current > 0) + usize::from(self.current + 1 < self.len)
     }
-    v.push(Entry::Head("NOW PLAYING"));
-    v.push(Entry::Track(idx));
-    if idx + 1 < len {
-        v.push(Entry::Head("NEXT UP"));
-        v.extend((idx + 1..len).map(Entry::Track));
+
+    fn get(&self, row: usize) -> Option<Entry> {
+        if row >= self.count() {
+            return None;
+        }
+        // Strip the optional PLAYED heading. The remaining heading for
+        // NOW PLAYING is then at the current track's queue index.
+        let Some(row) = row.checked_sub(usize::from(self.current > 0)) else {
+            return Some(Entry::Head("PLAYED"));
+        };
+        Some(match row.checked_sub(self.current) {
+            None => Entry::Track(row),
+            Some(0) => Entry::Head("NOW PLAYING"),
+            Some(1) => Entry::Track(self.current),
+            Some(2) => Entry::Head("NEXT UP"),
+            Some(_) => Entry::Track(row - 2),
+        })
     }
-    v
 }
 
 impl Crate {
@@ -80,8 +93,9 @@ impl Crate {
             self.go(View::Soon("queue"));
         }
         if let Some(n) = self.playback.now.as_ref() {
-            let at = entries(n.idx, n.tracks.len()).iter().position(|e| matches!(e, Entry::Track(i) if *i == n.idx)).unwrap_or(0);
-            self.queue_scroll.scroll_to_item(at.saturating_sub(2), gpui::ScrollStrategy::Top);
+            // Show two rows above the current track (PLAYED and NOW
+            // PLAYING add two rows before it, except at the very start).
+            self.queue_scroll.scroll_to_item(n.idx, gpui::ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -101,7 +115,7 @@ impl Crate {
         let Some(n) = self.playback.now.as_ref() else {
             return div().flex().flex_col().child(title("nothing playing".into())).into_any_element();
         };
-        let left: u64 = n.tracks.iter().skip(n.idx + 1).map(|t| t.duration_ms).sum::<u64>() + n.tracks.get(n.idx).map(|t| t.duration_ms.saturating_sub(n.elapsed_ms)).unwrap_or(0);
+        let left = n.remaining_ms();
         let upcoming = n.tracks.len().saturating_sub(n.idx + 1);
         let sub = format!("{} · {upcoming} up next · {} left", n.context, fmt_ms(left));
 
@@ -136,31 +150,25 @@ impl Crate {
             .child(div().flex_1())
             .when(upcoming > 0, |d| d.child(pill("q-clear", "Clear upcoming".into(), false).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx)))))
             .child(pill("q-save", "Save as playlist".into(), false).on_click(cx.listener(move |this, _, window, cx| {
-                let tracks = this.playback.now.as_ref().map(|n| n.tracks.clone()).unwrap_or_default();
-                this.save_tracks_as_playlist(&tracks, save_title.clone(), window, cx);
+                this.save_as_playlist(None, save_title.clone(), window, cx);
             })));
 
-        let count = entries(n.idx, n.tracks.len()).len();
+        let count = QueueRows { current: n.idx, len: n.tracks.len() }.count();
         let list = uniform_list(
             "queue-list",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let t = this.theme.clone();
                 let Some(n) = this.playback.now.as_ref() else { return Vec::new() };
-                let (idx, queue_id, refill) = (n.idx, n.queue_id, n.refill.is_some());
+                let (idx, version, refill) = (n.idx, n.queue_version(), n.refill.is_some());
+                // GPUI stores a pending press under the element ID before
+                // starting a drag. Scope rows and their buttons to this edit.
+                let row_id: gpui::SharedString = format!("q-row-{}-{}", version.0, version.1).into();
                 let first = this.first_editable();
-                let all = entries(idx, n.tracks.len());
-                let rows: Vec<(Entry, Option<crate::plex::Track>)> = range
-                    .filter_map(|r| all.get(r).copied())
-                    .map(|e| match e {
-                        Entry::Track(i) => (e, n.tracks.get(i).cloned()),
-                        Entry::Head(_) => (e, None),
-                    })
-                    .collect();
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(k, (e, tr))| match (e, tr) {
-                        (Entry::Head(h), _) => div()
+                let rows = QueueRows { current: idx, len: n.tracks.len() };
+                range.filter_map(|r| rows.get(r).map(|entry| (r, entry)))
+                    .map(|(k, entry)| match entry {
+                        Entry::Head(h) => div()
                             .id(("q-head", k))
                             .w_full()
                             .h(px(52.0))
@@ -174,18 +182,17 @@ impl Crate {
                             .text_color(rgb(t.text2))
                             .child(if h == "NEXT UP" && refill { "NEXT UP · RADIO KEEPS GOING" } else { h })
                             .into_any_element(),
-                        (Entry::Track(i), Some(tr)) => {
+                        Entry::Track(i) => {
+                            let tr = &n.tracks[i];
                             this.request_thumb(&tr.thumb);
                             let art = this.cover_image(&tr.thumb, "", 36.0, 4.0).into_any_element();
                             let playing = i == idx;
                             let played = i < idx;
                             let editable = i >= first && i > idx;
-                            let stop_line = this.playback.stop_after == Some(i) && i + 1 < this.playback.now.as_ref().map(|n| n.tracks.len()).unwrap_or(0);
+                            let stop_line = this.playback.stop_after == Some(i) && i + 1 < n.tracks.len();
                             let (bg, border, text) = (t.raised, t.line, t.text);
-                            let gtitle = tr.title.clone();
-                            let dkey = tr.rating_key.clone();
                             div()
-                                .id(("q-row", i))
+                                .id((row_id.clone(), i))
                                 .group("q-row")
                                 .w_full()
                                 .h(px(52.0))
@@ -201,14 +208,15 @@ impl Crate {
                                 .hover(|d| d.bg(rgb(t.raised)))
                                 .when(editable, |d| {
                                     let accent = t.accent;
+                                    let gtitle = tr.title.clone();
                                     // The whole row drags (a click without movement still plays).
-                                    d.on_drag(QueueDrag { from: i, key: dkey.clone(), queue_id, start: Default::default() }, move |dr, at, window, cx| {
+                                    d.on_drag(QueueDrag { from: i, version, start: Default::default() }, move |dr, at, window, cx| {
                                         dr.start.set(Some(window.mouse_position()));
                                         let title = gtitle.clone();
                                         cx.new(|_| QueueGhost { title, bg, border, text, grab_x: at.x })
                                     })
                                     .drag_over::<QueueDrag>(move |st, dr, _, _| {
-                                        if dr.queue_id != queue_id || dr.from == i {
+                                        if dr.version != version || dr.from == i {
                                             st
                                         } else if dr.from < i {
                                             st.border_b_2().border_color(rgb(accent))
@@ -217,23 +225,16 @@ impl Crate {
                                         }
                                     })
                                     .on_drop(cx.listener(move |this, dr: &QueueDrag, window, cx| {
-                                        // Dropped on its own row. Barely moved: a click that wobbled
-                                        // past the 2px drag threshold, so play it; otherwise a
-                                        // drag brought back to cancel.
-                                        if dr.queue_id == queue_id && dr.from == i {
-                                            if wobbled_click(&dr.start, window) && this.playback.now.as_ref().is_some_and(|n| n.queue_id == queue_id && n.idx != i) {
-                                                this.play_from(i, 0, cx);
-                                            }
+                                        // An intervening edit can put a different occurrence
+                                        // of the same song at either index. Cancel a stale drag.
+                                        let Some(n) = &this.playback.now else { return };
+                                        if dr.version != version || n.queue_version() != version {
                                             return;
                                         }
-                                        let first = this.first_editable();
-                                        // Where the dragged track is now, nearest its old place.
-                                        let from = this.playback.now.as_ref().filter(|n| n.queue_id == dr.queue_id).and_then(|n| {
-                                            let at = |j: usize| n.tracks.get(j).is_some_and(|t| t.rating_key == dr.key);
-                                            if at(dr.from) { Some(dr.from) } else { (first..n.tracks.len()).filter(|&j| at(j)).min_by_key(|&j| j.abs_diff(dr.from)) }
-                                        });
-                                        if let Some(from) = from {
-                                            this.move_upcoming(from, i, cx);
+                                        if dr.from != i {
+                                            this.move_upcoming(dr.from, i, cx);
+                                        } else if n.idx != i && wobbled_click(&dr.start, window) {
+                                            this.play_from(i, 0, cx);
                                         }
                                     }))
                                 })
@@ -270,7 +271,9 @@ impl Crate {
                                                 .child(icons::icon("play", crate::ROW_PLAY_ICON, t.text))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.play_from(i, 0, cx);
+                                                    if this.playback.now.as_ref().is_some_and(|n| n.queue_version() == version) {
+                                                        this.play_from(i, 0, cx);
+                                                    }
                                                 })),
                                         )),
                                 )
@@ -283,10 +286,10 @@ impl Crate {
                                         .flex_col()
                                         .gap(px(3.0))
                                         .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(if playing { t.accent } else { t.text })).truncate().child(tr.title.clone()))
-                                        .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).child(this.track_byline("by", &tr, cx))),
+                                        .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).child(this.track_byline("by", tr, cx))),
                                 )
                                 .when(stop_line, |d| d.child(div().font_family(MONO).text_size(px(10.0)).text_color(rgb(t.red)).child("STOPS HERE")))
-                                .child(this.track_stars(format!("q-r-{i}"), &tr, &t, cx))
+                                .child(this.track_stars(format!("q-r-{i}"), tr, &t, cx))
                                 .child(div().w(px(56.0)).flex().justify_end().font_family(MONO).text_size(px(12.0)).text_color(rgb(t.muted)).child(fmt_ms(tr.duration_ms)))
                                 .child(
                                     div().w(px(28.0)).flex().justify_center().when(editable, |d| {
@@ -306,19 +309,20 @@ impl Crate {
                                                 .child("×")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.remove_upcoming(i, cx);
+                                                    if this.playback.now.as_ref().is_some_and(|n| n.queue_version() == version) {
+                                                        this.remove_upcoming(i, cx);
+                                                    }
                                                 })),
                                         )
                                     }),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.playback.now.as_ref().is_some_and(|n| n.idx != i) {
+                                    if this.playback.now.as_ref().is_some_and(|n| n.queue_version() == version && n.idx != i) {
                                         this.play_from(i, 0, cx);
                                     }
                                 }))
                                 .into_any_element()
                         }
-                        _ => div().h(px(52.0)).into_any_element(),
                     })
                     .collect()
             }),
@@ -328,5 +332,31 @@ impl Crate {
         .px(px(PAD_X));
 
         div().size_full().flex().flex_col().child(title(sub)).child(actions).child(list).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry::*, QueueRows};
+
+    #[test]
+    fn rows_include_only_nonempty_sections_and_ignore_stale_scroll_ranges() {
+        for len in 1..20 {
+            for current in 0..len {
+                let rows = QueueRows { current, len };
+                let mut expected = Vec::new();
+                if current > 0 {
+                    expected.push(Head("PLAYED"));
+                    expected.extend((0..current).map(Track));
+                }
+                expected.extend([Head("NOW PLAYING"), Track(current)]);
+                if current + 1 < len {
+                    expected.push(Head("NEXT UP"));
+                    expected.extend((current + 1..len).map(Track));
+                }
+                assert_eq!(rows.count(), expected.len());
+                assert_eq!((0..expected.len() + 3).filter_map(|r| rows.get(r)).collect::<Vec<_>>(), expected);
+            }
+        }
     }
 }

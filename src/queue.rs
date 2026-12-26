@@ -13,6 +13,167 @@ pub(crate) enum Repeat {
     One,
 }
 
+#[derive(Clone, Copy)]
+enum Edit {
+    Remove(usize),
+    Move { from: usize, to: usize },
+    Clear,
+}
+
+/// Only the track list and stop marker need to change before the decoder
+/// accepts an edit. Keep the removed tracks for rollback, not a queue copy.
+struct PendingEdit {
+    edit: Edit,
+    removed: Vec<Track>,
+    stop_before: Option<usize>,
+}
+
+/// Follow a track (or its stop marker) across a drag.
+fn moved_index(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < i && to >= i {
+        i - 1
+    } else if from > i && to <= i {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn move_track(tracks: &mut [Track], from: usize, to: usize) {
+    if from < to {
+        tracks[from..=to].rotate_left(1);
+    } else {
+        tracks[to..=from].rotate_right(1);
+    }
+}
+
+impl Edit {
+    fn stage(self, tracks: &mut Vec<Track>, first: usize, stop: &mut Option<usize>) -> Option<PendingEdit> {
+        let stop_before = *stop;
+        let editable = first..tracks.len();
+        let removed = match self {
+            Self::Remove(i) if editable.contains(&i) => {
+                // A mark on this track falls back to the preceding track.
+                if let Some(s) = stop && *s >= i {
+                    *s = s.saturating_sub(1);
+                }
+                vec![tracks.remove(i)]
+            }
+            Self::Move { from, to } if editable.contains(&from) && editable.contains(&to) => {
+                move_track(tracks, from, to);
+                *stop = stop.map(|s| moved_index(s, from, to));
+                Vec::new()
+            }
+            Self::Clear if !editable.is_empty() => {
+                if stop.is_some_and(|s| s >= first) {
+                    *stop = None;
+                }
+                tracks.split_off(first)
+            }
+            _ => return None,
+        };
+        Some(PendingEdit { edit: self, removed, stop_before })
+    }
+}
+
+impl PendingEdit {
+    fn rollback(self, tracks: &mut Vec<Track>, stop: &mut Option<usize>) {
+        *stop = self.stop_before;
+        match self.edit {
+            Edit::Remove(i) => { tracks.splice(i..i, self.removed); }
+            Edit::Move { from, to } => move_track(tracks, to, from),
+            Edit::Clear => tracks.extend(self.removed),
+        }
+    }
+
+    fn commit(self, now: &mut crate::Now, live: bool) -> usize {
+        match self.edit {
+            Edit::Remove(i) => {
+                now.orig_order.retain_mut(|slot| {
+                    if *slot == i {
+                        return false;
+                    }
+                    if *slot > i {
+                        *slot -= 1;
+                    }
+                    true
+                });
+                // A live handover has already set the exact new end.
+                if !live && now.engine_end > i {
+                    now.engine_end -= 1;
+                }
+            }
+            Edit::Move { from, to } => {
+                for slot in &mut now.orig_order {
+                    *slot = moved_index(*slot, from, to);
+                }
+            }
+            Edit::Clear => {
+                now.orig_order.retain(|&i| i < now.tracks.len());
+                now.engine_end = now.engine_end.min(now.tracks.len());
+                // Only an accepted clear should turn off radio.
+                now.refill = None;
+            }
+        }
+        self.removed.len()
+    }
+}
+
+impl crate::Now {
+    /// Map original queue slots to their current indices, so even identical
+    /// songs with different playlist item IDs can be put back exactly.
+    fn inserted(&mut self, at: usize, count: usize, next: bool) {
+        let mut pos = self.orig_order.len();
+        if next {
+            for (i, slot) in self.orig_order.iter_mut().enumerate() {
+                if *slot == self.idx {
+                    pos = i + 1;
+                } else if *slot >= at {
+                    *slot += count;
+                }
+            }
+        }
+        self.orig_order.splice(pos..pos, at..at + count);
+    }
+
+    /// Apply a permutation of the editable tail. Each swap puts one track
+    /// in its final slot, without cloning tracks or their strings.
+    fn move_to_slots(&mut self, from: usize, mut slots: Vec<usize>) {
+        for i in &mut self.orig_order {
+            if *i >= from {
+                *i = from + slots[*i - from];
+            }
+        }
+        let tracks = &mut self.tracks[from..];
+        for i in 0..tracks.len() {
+            while slots[i] != i {
+                let to = slots[i];
+                tracks.swap(i, to);
+                slots.swap(i, to);
+            }
+        }
+    }
+
+    /// Return the inverse permutation for rollback if the decoder advances.
+    pub(crate) fn reorder(&mut self, from: usize, shuffle: bool) -> Vec<usize> {
+        let order = if shuffle {
+            let mut order: Vec<_> = (0..self.tracks.len() - from).collect();
+            crate::shuffle(&mut order);
+            order
+        } else {
+            self.orig_order.iter().filter_map(|i| i.checked_sub(from)).collect()
+        };
+        let mut slots = vec![0; order.len()];
+        for (to, &source) in order.iter().enumerate() {
+            slots[source] = to;
+        }
+        self.move_to_slots(from, slots);
+        order
+    }
+}
+
 impl Crate {
     /// Linear leveling gain for `t` under the current setting: 10^(dB/20),
     /// held under 1/peak so it can't clip; 1.0 when off or not analyzed.
@@ -174,57 +335,27 @@ impl Crate {
         (now.idx + 1).max(now.start_idx + decoded)
     }
 
-    /// Edit the upcoming tracks with `f` (which returns false to refuse) and
-    /// hand the result to the engine, against the same decoder position; if
-    /// the decoder moves on meanwhile, undo and try again.
-    /// `f` also moves the "stop after" mark with its track, so the engine
-    /// is handed the new order and the new stop point together.
-    fn edit_upcoming(&mut self, mut f: impl FnMut(&mut crate::Now, usize, &mut Option<usize>) -> bool) -> bool {
+    /// The decoder may open another track during handover. Undo and
+    /// retry against its new position without copying the whole queue.
+    fn edit_upcoming(&mut self, edit: Edit) -> Option<usize> {
         for _ in 0..5 {
             let started = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
             let first = self.first_editable();
-            let stop_before = self.playback.stop_after;
-            let mut stop = self.playback.stop_after;
-            let Some(now) = self.playback.now.as_mut() else { return false };
-            let before = (now.tracks.clone(), now.orig_order.clone(), now.engine_end);
-            if !f(now, first, &mut stop) {
-                return false;
-            }
-            self.playback.stop_after = stop;
+            let now = self.playback.now.as_mut()?;
+            let pending = edit.stage(&mut now.tracks, first, &mut self.playback.stop_after)?;
             if started.is_none_or(|s| self.hand_over(s)) {
-                self.request_queue_art();
-                return true;
+                let removed = pending.commit(self.playback.now.as_mut()?, started.is_some());
+                self.queue_changed();
+                return Some(removed);
             }
-            self.playback.stop_after = stop_before;
-            if let Some(now) = self.playback.now.as_mut() {
-                (now.tracks, now.orig_order, now.engine_end) = before;
-            }
+            pending.rollback(&mut self.playback.now.as_mut()?.tracks, &mut self.playback.stop_after);
         }
-        false
+        None
     }
 
     /// Drop upcoming track `i` from the queue.
     pub(crate) fn remove_upcoming(&mut self, i: usize, cx: &mut Context<Self>) {
-        let ok = self.edit_upcoming(|now, first, stop| {
-            if i < first || i >= now.tracks.len() {
-                return false;
-            }
-            // The mark stays on its track (or the one before, if it's this one).
-            if let Some(s) = stop.as_mut()
-                && *s >= i
-            {
-                *s = s.saturating_sub(1);
-            }
-            let t = now.tracks.remove(i);
-            if let Some(p) = now.orig_order.iter().rposition(|k| *k == t.rating_key) {
-                now.orig_order.remove(p);
-            }
-            if now.engine_end > i {
-                now.engine_end -= 1;
-            }
-            true
-        });
-        if !ok {
+        if self.edit_upcoming(Edit::Remove(i)).is_none() {
             self.say("That track has already started loading; it can't be removed now");
         }
         cx.notify();
@@ -235,25 +366,7 @@ impl Crate {
         if from == to {
             return;
         }
-        let ok = self.edit_upcoming(|now, first, stop| {
-            if from < first || to < first || from >= now.tracks.len() || to >= now.tracks.len() {
-                return false;
-            }
-            let t = now.tracks.remove(from);
-            now.tracks.insert(to, t);
-            // The mark follows its track.
-            if let Some(s) = stop.as_mut() {
-                if *s == from {
-                    *s = to;
-                } else if from < *s && to >= *s {
-                    *s -= 1;
-                } else if from > *s && to <= *s {
-                    *s += 1;
-                }
-            }
-            true
-        });
-        if !ok {
+        if self.edit_upcoming(Edit::Move { from, to }).is_none() {
             self.say("Those tracks have already started loading; they can't be moved now");
         }
         cx.notify();
@@ -261,28 +374,7 @@ impl Crate {
 
     /// Remove every upcoming track that can still be removed.
     pub(crate) fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
-        let mut removed = 0;
-        let ok = self.edit_upcoming(|now, first, stop| {
-            if first >= now.tracks.len() {
-                return false;
-            }
-            // A stop on a track being cleared goes with it; one before stays.
-            if stop.is_some_and(|s| s >= first) {
-                *stop = None;
-            }
-            let gone: Vec<Track> = now.tracks.drain(first..).collect();
-            removed = gone.len();
-            for t in &gone {
-                if let Some(p) = now.orig_order.iter().rposition(|k| *k == t.rating_key) {
-                    now.orig_order.remove(p);
-                }
-            }
-            now.engine_end = now.engine_end.min(now.tracks.len());
-            // Radio: cleared means cleared, not refilled behind your back.
-            now.refill = None;
-            true
-        });
-        if ok {
+        if let Some(removed) = self.edit_upcoming(Edit::Clear) {
             self.say(format!("Cleared {removed} upcoming track{}", if removed == 1 { "" } else { "s" }));
         } else {
             self.say("The next track has already started loading; nothing else to clear");
@@ -345,10 +437,6 @@ impl Crate {
             let opened = now.start_idx + decoded;
             let at = if next { (now.idx + 1).max(opened) } else { now.tracks.len() }.min(now.tracks.len());
             now.tracks.splice(at..at, tracks.iter().cloned());
-            // Shuffle-off order: right after the current track, or at the end.
-            let cur_key = now.tracks.get(now.idx).map(|t| t.rating_key.clone());
-            let opos = if next { cur_key.and_then(|k| now.orig_order.iter().position(|o| *o == k)).map(|p| p + 1).unwrap_or(now.orig_order.len()) } else { now.orig_order.len() };
-            now.orig_order.splice(opos..opos, tracks.iter().map(|t| t.rating_key.clone()));
             // Tracks before `at` that were handed to the engine shift with the insert.
             if now.engine_end > at {
                 now.engine_end += n;
@@ -370,7 +458,6 @@ impl Crate {
                     self.playback.stop_after = stop0;
                     if let Some(now) = self.playback.now.as_mut() {
                         now.tracks.drain(at..at + n);
-                        now.orig_order.drain(opos..opos + n);
                         if now.engine_end > at + n {
                             now.engine_end -= n;
                         }
@@ -383,8 +470,11 @@ impl Crate {
             cx.notify();
             return;
         };
+        if let Some(now) = self.playback.now.as_mut() {
+            now.inserted(at, n, next);
+        }
         self.status = format!("{} {label}", if next { "Playing next:" } else { "Added to queue:" }).into();
-        self.request_queue_art();
+        self.queue_changed();
         // The queue already ran out (not stopped): carry on with the new tracks.
         if let Some(now) = self.playback.now.as_ref()
             && now.finished
@@ -498,38 +588,31 @@ impl Crate {
 
     pub(crate) fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.playback.shuffle = !self.playback.shuffle;
-        // The upcoming order is about to change: a stop past the current
-        // track no longer points at what was asked for.
-        let reshuffled_from = self.first_editable();
-        if self.playback.stop_after.is_some_and(|s| s >= reshuffled_from) {
-            self.playback.stop_after = None;
-        }
-        // Reorder and hand over against the SAME `started`: if the decoder opens a
-        // track in between, replace_upcoming fails and we redo it from the new point.
+        let stop = self.playback.stop_after;
+        let mut accepted = self.playback.now.is_none();
         for _ in 0..5 {
-            let started = self.playback.engine.as_ref().map(|e| e.started());
+            let started = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
+            let first = self.first_editable();
             let Some(n) = self.playback.now.as_mut() else { break };
-            let from = (n.start_idx + started.unwrap_or(0)).max(n.idx + 1).min(n.tracks.len());
-            let before = n.tracks[from..].to_vec();
-            if self.playback.shuffle {
-                crate::shuffle(&mut n.tracks[from..]);
-            } else {
-                let pos: std::collections::HashMap<&str, usize> =
-                    n.orig_order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-                n.tracks[from..].sort_by_key(|t| pos.get(t.rating_key.as_str()).copied().unwrap_or(usize::MAX));
-            }
-            let Some(started) = started else { break };
-            if self.hand_over(started) {
+            let from = first.min(n.tracks.len());
+            // A stop inside the reshuffled tail no longer points at the requested track.
+            self.playback.stop_after = stop.filter(|&s| s < from);
+            let undo = n.reorder(from, self.playback.shuffle);
+            if started.is_none_or(|s| self.hand_over(s)) {
+                accepted = true;
                 break;
             }
-            // The decoder opened a track meanwhile: the engine refused this order,
-            // so undo it and rebuild from the new position.
+            // The decoder opened a track meanwhile. Undo before retrying.
             if let Some(n) = self.playback.now.as_mut() {
-                n.tracks.truncate(from);
-                n.tracks.extend(before);
+                n.move_to_slots(from, undo);
             }
         }
-        self.request_queue_art();
+        if !accepted {
+            self.playback.stop_after = stop;
+            self.playback.shuffle = !self.playback.shuffle;
+            self.say("Couldn't change shuffle while playback moved on. Try again");
+        }
+        self.queue_changed();
         let _ = self.mpris.send(crate::mpris::Update::Modes { shuffle: self.playback.shuffle, repeat: self.playback.repeat });
         cx.notify();
     }
@@ -637,5 +720,117 @@ mod gain_tests {
         assert_eq!(linear_gain(&Gain { track_db: Some(0.0), ..Default::default() }, false), 1.0);
         // No peak known: never boost.
         assert_eq!(linear_gain(&Gain { track_db: Some(6.0), ..Default::default() }, false), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn queue() -> crate::Now {
+        let tracks = ["a", "c", "a", "b", "a"].map(|key| Track { rating_key: key.into(), ..Default::default() });
+        let order = [0, 3, 2, 1, 4];
+        let mut now = crate::Now::restored(String::new(), None, tracks.into(), 0, 0, Some("radio".into()), order.into(), 1);
+        now.engine_end = now.tracks.len();
+        now
+    }
+
+    fn keys(now: &crate::Now) -> Vec<&str> {
+        now.tracks.iter().map(|t| t.rating_key.as_str()).collect()
+    }
+
+    #[test]
+    fn rejected_clear_preserves_radio_and_retries_after_the_track_just_opened() {
+        let mut now = queue();
+        let mut stop = Some(2);
+        let pending = Edit::Clear.stage(&mut now.tracks, 2, &mut stop).unwrap();
+        assert_eq!(stop, None);
+        pending.rollback(&mut now.tracks, &mut stop);
+        assert_eq!(stop, Some(2));
+        assert_eq!(keys(&now), ["a", "c", "a", "b", "a"]);
+        assert_eq!(now.orig_order, [0, 3, 2, 1, 4]);
+        assert_eq!(now.refill.as_deref(), Some("radio"));
+        assert_eq!(now.engine_end, 5);
+
+        let retry = Edit::Clear.stage(&mut now.tracks, 3, &mut stop).unwrap();
+        assert_eq!(retry.commit(&mut now, false), 2);
+        assert_eq!(stop, Some(2));
+        assert_eq!(keys(&now), ["a", "c", "a"]);
+        assert_eq!(now.orig_order, [0, 2, 1]);
+        assert_eq!(now.refill, None);
+        assert_eq!(now.engine_end, 3);
+        assert!(Edit::Clear.stage(&mut now.tracks, 3, &mut stop).is_none());
+    }
+
+    #[test]
+    fn move_and_remove_rollback_restore_positions_and_stop_marks() {
+        for (edit, expected) in [(Edit::Move { from: 1, to: 3 }, 3), (Edit::Move { from: 3, to: 1 }, 2), (Edit::Remove(1), 0)] {
+            let mut now = queue();
+            let mut stop = Some(1);
+            let pending = edit.stage(&mut now.tracks, 1, &mut stop).unwrap();
+            assert_eq!(stop, Some(expected));
+            pending.rollback(&mut now.tracks, &mut stop);
+            assert_eq!(stop, Some(1));
+            assert_eq!(keys(&now), ["a", "c", "a", "b", "a"]);
+            assert!(edit.stage(&mut now.tracks, 2, &mut stop).is_none());
+        }
+    }
+
+    #[test]
+    fn unshuffle_keeps_duplicate_slots_and_is_reversible() {
+        let mut now = queue();
+        let undo = now.reorder(1, false);
+        assert_eq!(keys(&now), ["a", "b", "a", "c", "a"]);
+        now.move_to_slots(1, undo);
+        assert_eq!(keys(&now), ["a", "c", "a", "b", "a"]);
+        assert_eq!(now.orig_order, [0, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn moving_and_removing_a_duplicate_keeps_the_other_playlist_item_in_place() {
+        let tracks = ["x", "a", "b", "a"].iter().enumerate()
+            .map(|(i, &key)| Track { rating_key: key.into(), playlist_item: i as u64 + 1, ..Default::default() }).collect();
+        let mut now = crate::Now::restored(String::new(), None, tracks, 0, 0, None, vec![0, 1, 2, 3], 1);
+        for edit in [Edit::Move { from: 3, to: 1 }, Edit::Remove(1)] {
+            edit.stage(&mut now.tracks, 1, &mut None).unwrap().commit(&mut now, false);
+        }
+        now.reorder(1, true);
+        now.reorder(1, false);
+        assert_eq!(now.tracks.iter().map(|t| t.playlist_item).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn play_next_uses_the_current_occurrence_and_leaves_opened_tracks_in_place() {
+        let mut now = queue();
+        now.idx = 2;
+        now.tracks.insert(4, Track { rating_key: "new".into(), ..Default::default() });
+        now.inserted(4, 1, true);
+        assert_eq!(now.orig_order, [0, 3, 2, 4, 1, 5]);
+        now.reorder(4, false);
+        assert_eq!(keys(&now), ["a", "c", "a", "b", "new", "a"]);
+    }
+
+    #[test]
+    fn removing_the_middle_copy_keeps_the_other_copies_in_their_slots() {
+        let mut now = queue();
+        let pending = Edit::Remove(2).stage(&mut now.tracks, 1, &mut None).unwrap();
+        pending.commit(&mut now, false);
+        assert_eq!(now.orig_order, [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn removal_adjusts_only_an_offline_engine_end() {
+        for live in [false, true] {
+            let mut now = queue();
+            let mut stop = Some(4);
+            let pending = Edit::Remove(3).stage(&mut now.tracks, 2, &mut stop).unwrap();
+            if live {
+                now.engine_end = 4;
+            }
+            pending.commit(&mut now, live);
+            assert_eq!(now.engine_end, 4);
+            assert_eq!(now.orig_order, [0, 2, 1, 3]);
+            assert_eq!(stop, Some(3));
+        }
     }
 }

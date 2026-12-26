@@ -175,7 +175,7 @@ impl Crate {
                             "pldel" => {
                                 if let View::Playlist { key, title, .. } = &this.view {
                                     let (k, t) = (key.clone(), title.clone());
-                                    this.delete_playlist_clicked_pub(k, t, cx);
+                                    this.delete_playlist_clicked(k, t, cx);
                                 }
                             }
                             k if k.starts_with("plrm:") => this.remove_playlist_row(k[5..].parse().unwrap_or(0), cx),
@@ -183,7 +183,7 @@ impl Crate {
                             k if k.starts_with("plmove:") => {
                                 let mut it = k[7..].split(':').map(|v| v.parse::<usize>().unwrap_or(0));
                                 let (f, t) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
-                                this.move_playlist_row_pub(f, t, cx);
+                                this.move_playlist_row(f, t, cx);
                             }
                             k if k.starts_with("pladd:") => this.add_selection_to_playlist(k[6..].to_string(), "test".into(), cx),
                             "np" => this.open_now_playing(None, cx),
@@ -226,8 +226,7 @@ impl Crate {
                             k if k.starts_with("mixsave:") => {
                                 if let View::Mix { id } = &this.view {
                                     let id = id.clone();
-                                    let tracks = this.mixes.get(&id).and_then(|p| p.tracks.clone()).unwrap_or_default();
-                                    this.save_tracks_as_playlist(&tracks, k[8..].to_string(), window, cx);
+                                    this.save_as_playlist(Some(&id), k[8..].to_string(), window, cx);
                                 }
                             }
                             "bottom" => {

@@ -782,10 +782,7 @@ impl Crate {
         let header = matches!(self.view, View::Library).then(|| self.library_header(t, cx));
         let page = match &self.view {
             View::Home => self.home_view(t, cx),
-            View::Artist { key, name, info } => {
-                let (key, name, info) = (key.clone(), name.clone(), info.clone());
-                self.artist_view(&key, &name, info.as_ref(), t, cx)
-            }
+            View::Artist { key, name, info } => self.artist_view(key, name, info.as_ref(), t, cx),
             View::Library => self.library_grid(t, cx),
             View::Soon("stations") => self.stations_view(t, cx),
             View::Soon("audio") => self.audio_settings_view(t, cx),
@@ -798,14 +795,8 @@ impl Crate {
             View::Soon("queue") => self.queue_view(t, cx),
             View::Soon("sonic") => self.sonic_view(t, cx),
             View::Soon(name) => self.soon_view(name, t),
-            View::Album { ix, tracks } => {
-                let (ix, tracks) = (*ix, tracks.clone());
-                self.album_view(ix, tracks.as_ref(), t, cx)
-            }
-            View::Playlist { key, title, detail } => {
-                let (key, title, detail) = (key.clone(), title.clone(), detail.clone());
-                self.playlist_view(&key, &title, detail.as_deref(), t, cx)
-            }
+            View::Album { ix, tracks } => self.album_view(*ix, tracks.as_deref(), t, cx),
+            View::Playlist { key, title, detail } => self.playlist_view(key, title, detail.as_deref(), t, cx),
             View::Mix { id } => self.mix_view(id, cx),
         };
         let naming = if matches!(self.view, View::Library) { None } else { self.naming_bar(t, cx) };

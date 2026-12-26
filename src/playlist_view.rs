@@ -157,9 +157,9 @@ impl Crate {
             return;
         }
         if shuffle {
-            let mut tracks = d.tracks.clone();
-            crate::shuffle(&mut tracks);
-            tracks.truncate(QUEUE_MAX);
+            let mut picks: Vec<_> = d.tracks.iter().collect();
+            crate::shuffle(&mut picks);
+            let tracks = picks.into_iter().take(QUEUE_MAX).cloned().collect();
             self.start_queue(format!("{title} (shuffled)"), ck, tracks, 0, cx);
         } else if d.tracks.len() <= QUEUE_MAX {
             self.start_queue(title, ck, d.tracks.clone(), i, cx);
@@ -187,7 +187,7 @@ impl Crate {
     }
 
     /// Test hook: move row `from` of the playlist on screen to position `to`.
-    pub(crate) fn move_playlist_row_pub(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    pub(crate) fn move_playlist_row(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if let View::Playlist { key, detail: Some(d), .. } = &self.view
             && let Some(&item) = d.item_ids.get(from)
         {
@@ -361,13 +361,8 @@ impl Crate {
         .detach();
     }
 
-    /// Test hook entry for the Delete button.
-    pub(crate) fn delete_playlist_clicked_pub(&mut self, key: String, title: String, cx: &mut Context<Self>) {
-        self.delete_playlist_clicked(key, title, cx);
-    }
-
     /// Delete takes two clicks: the first arms it for a few seconds.
-    fn delete_playlist_clicked(&mut self, key: String, title: String, cx: &mut Context<Self>) {
+    pub(crate) fn delete_playlist_clicked(&mut self, key: String, title: String, cx: &mut Context<Self>) {
         let armed = self.playlist_delete_armed.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < std::time::Duration::from_secs(4));
         if self.playlist_busy || self.playlist_pending(&key) {
             self.say("Still saving the last playlist change…");
