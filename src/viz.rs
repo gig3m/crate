@@ -388,10 +388,11 @@ impl Crate {
     /// A live style is showing over audio that is playing, or still settling
     /// to rest after a pause or stop: worth animating. ("Showing": drawn in
     /// the last 500 ms, longer than the 250 ms poll that redraws the app.)
-    fn viz_animating(&self) -> bool {
-        let v = self.viz.borrow();
+    fn viz_animating(&self, v: &Viz) -> bool {
+        // A paused or finished queue can still have an engine. Once the
+        // bars settle, unrelated redraws must not restart the timer.
         let playing = self.playback.engine.is_some() && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished);
-        v.style.live() && v.drawn.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) && (playing || !v.at_rest())
+        !self.ui.palette && v.style.live() && v.drawn.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) && (playing || !v.at_rest())
     }
 
     /// Repaint at ~30 fps until the last live bar settles or disappears.
@@ -400,13 +401,15 @@ impl Crate {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
                 let ticking = this.update(cx, |this, cx| {
-                    if !this.viz_animating() || this.ui.palette {
-                        this.viz.borrow_mut().ticking = false;
+                    let mut v = this.viz.borrow_mut();
+                    if !this.viz_animating(&v) {
+                        v.ticking = false;
                         return false;
                     }
                     // The compact tile draws in the app. Otherwise only
                     // the layer repaints, with the app cached beneath it.
-                    let layered = !this.viz.borrow().live_bars.is_empty();
+                    let layered = !v.live_bars.is_empty();
+                    drop(v);
                     match this.viz_layer.as_ref().filter(|_| layered) {
                         Some(layer) => layer.update(cx, |_, cx| cx.notify()),
                         None => cx.notify(),
@@ -430,7 +433,7 @@ impl Crate {
         v.drawn.set(Some(std::time::Instant::now()));
         // Playback, style and visibility changes redraw the bar. Start
         // one timer here even when both the player and Now Playing draw it.
-        if !v.ticking && v.style.live() && !self.ui.palette && (self.playback.engine.is_some() || !v.at_rest()) {
+        if !v.ticking && self.viz_animating(&v) {
             v.ticking = true;
             Self::start_viz_ticker(cx);
         }
@@ -445,8 +448,9 @@ impl Crate {
             if !v.live_bars.iter().any(|(b, _)| *b == id) {
                 v.live_bars.push((id, height));
             }
-        } else if v.style.live() && !self.ui.palette {
-            // (Under the palette the bar holds still, dimmed with the rest.)
+        } else if v.ticking && v.style.live() && !self.ui.palette {
+            // A settled, paused bar must not pick up old audio without
+            // a timer to decay it. The live layer follows the same rule.
             v.sample(self.playback.engine.as_ref().map(|e| &e.stats.scope));
         }
         // A drag shows on the bar it started on.
@@ -741,7 +745,7 @@ impl gpui::Render for VizLayer {
         // app (painted first, beneath) has rendered and laid out this frame.
         {
             let mut v = self.viz.borrow_mut();
-            if v.style.live() && !v.live_bars.is_empty() && v.theme.is_some() {
+            if v.ticking && v.style.live() && !v.live_bars.is_empty() && v.theme.is_some() {
                 let stats = v.stats.clone();
                 v.sample(stats.as_ref().map(|s| &s.scope));
                 v.drawn.set(Some(std::time::Instant::now()));
