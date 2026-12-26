@@ -328,7 +328,6 @@ impl Crate {
             }
         })
         .detach();
-        Self::start_viz_ticker(cx);
         cx.subscribe(&search, |this, input, ev: &gpui_component::input::InputEvent, cx| {
             use gpui_component::input::InputEvent;
             if let InputEvent::Change = ev {

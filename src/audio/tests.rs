@@ -1,6 +1,28 @@
 //! Real decoder, memory-only sink. No PipeWire context, server or output device.
 use super::*;
 
+#[test]
+fn scope_reads_recent_stereo_frames_across_wraps() {
+    let scope = Scope::default();
+    let mut out = vec![1.0];
+    assert!(!scope.latest(1, &mut out));
+    assert!(out.is_empty());
+    let mut history = Vec::new();
+    for frames in [1, SCOPE_FRAMES - 1, 17, SCOPE_FRAMES * 2 + 3] {
+        for _ in 0..frames * CHANNELS {
+            let i = history.len();
+            history.push(i as f32);
+            scope.push(i as u64, history[i]);
+        }
+        scope.head.store(history.len() as u64, Ordering::Release);
+        for want in [0, 1, 64, 2048, SCOPE_FRAMES, usize::MAX] {
+            assert!(scope.latest(want, &mut out));
+            let start = history.len().saturating_sub(want.min(SCOPE_FRAMES) * CHANNELS);
+            assert_eq!(out, history[start..]);
+        }
+    }
+}
+
 fn wav(dir: &std::path::Path, value: i16) -> Item {
     let path = dir.join(format!("{value}.wav"));
     let mut bytes = b"RIFF".to_vec();

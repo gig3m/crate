@@ -180,7 +180,7 @@ pub struct Stats {
 /// interleaved stereo samples (f32 bits) and bumps `head`; readers copy the
 /// latest frames. A torn read only costs a visual glitch.
 pub struct Scope {
-    ring: Box<[AtomicU32]>,
+    ring: Box<[AtomicU32; SCOPE_FRAMES * CHANNELS]>,
     head: AtomicU64,
     /// Rate of the samples in the ring (Hz).
     pub rate: AtomicU32,
@@ -191,7 +191,7 @@ pub const SCOPE_FRAMES: usize = 4096;
 
 impl Default for Scope {
     fn default() -> Self {
-        Self { ring: (0..SCOPE_FRAMES * CHANNELS).map(|_| AtomicU32::new(0)).collect(), head: AtomicU64::new(0), rate: AtomicU32::new(0) }
+        Self { ring: Box::new([const { AtomicU32::new(0) }; SCOPE_FRAMES * CHANNELS]), head: AtomicU64::new(0), rate: AtomicU32::new(0) }
     }
 }
 
@@ -222,10 +222,14 @@ impl Scope {
         if head == 0 {
             return false;
         }
-        let n = self.ring.len() as u64;
-        let want = (frames * CHANNELS) as u64;
-        let start = head.saturating_sub(want);
-        out.extend((start..head).map(|i| f32::from_bits(self.ring[(i % n) as usize].load(Ordering::Relaxed))));
+        // At most one wrap. Walk two contiguous slices in playback order.
+        let len = head.min((frames * CHANNELS) as u64) as usize;
+        let start = ((head - len as u64) % self.ring.len() as u64) as usize;
+        let first = len.min(self.ring.len() - start);
+        out.reserve(len);
+        for part in [&self.ring[start..start + first], &self.ring[..len - first]] {
+            out.extend(part.iter().map(|sample| f32::from_bits(sample.load(Ordering::Relaxed))));
+        }
         true
     }
 }

@@ -16,6 +16,8 @@ use crate::{Crate, mpris::Transport, theme::Theme};
 pub(crate) const BARS: usize = 96;
 /// FFT size for the spectrum (the whole output tap: finer bass bands).
 const FFT: usize = crate_audio::audio::SCOPE_FRAMES;
+/// Stereo frames used by the waveform and meters.
+const SHORT_FRAMES: usize = 2048;
 /// Spectrum range: lowest band edge (Hz); the top is 18 kHz or Nyquist.
 const LO_HZ: f32 = 40.0;
 /// Pointer travel (px) that turns a click into a drag.
@@ -90,6 +92,8 @@ pub(crate) struct Viz {
     pub palette: usize,
     buf: Vec<f32>,
     spectrum: Vec<f32>,
+    analyzer: Option<Spectrum>,
+    ticking: bool,
     level: [f32; 2],
     peak: [f32; 2],
     peak_at: [Option<std::time::Instant>; 2],
@@ -179,14 +183,20 @@ impl Viz {
             return;
         }
         // Nothing new played for a while (pause, stop, underrun): fall to rest.
-        let have = fresh && scope.is_some_and(|s| s.latest(FFT, &mut self.buf));
+        // The waveform and meters only use the newest ~45 ms at 44.1 kHz.
+        let frames = if self.style == Style::Spectrum { FFT } else { SHORT_FRAMES };
+        let have = fresh && scope.is_some_and(|s| s.latest(frames, &mut self.buf));
         if !have {
             self.buf.clear();
         }
         match self.style {
             Style::Spectrum => {
                 let rate = scope.map(|s| s.rate.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(44_100).max(8000) as f32;
-                let bands = if have && self.buf.len() >= FFT * 2 { spectrum(&self.buf, rate) } else { vec![0.0; BARS] };
+                let bands = if let Some(stereo) = self.buf.last_chunk() {
+                    self.analyzer.get_or_insert_with(Spectrum::new).bands(stereo, rate)
+                } else {
+                    [0.0; BARS]
+                };
                 if self.spectrum.len() != BARS {
                     self.spectrum = vec![0.0; BARS];
                 }
@@ -204,11 +214,16 @@ impl Viz {
                     }
                     return;
                 }
-                let tail = self.buf.len().saturating_sub(2048 * 2);
+                let (samples, _) = self.buf.as_chunks::<2>();
                 for ch in 0..2 {
-                    let xs: Vec<f32> = self.buf[tail..].iter().skip(ch).step_by(2).copied().collect();
-                    let rms = if xs.is_empty() { 0.0 } else { (xs.iter().map(|x| x * x).sum::<f32>() / xs.len() as f32).sqrt() };
-                    let pk = xs.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    let mut power = 0.0;
+                    let mut pk = 0.0f32;
+                    for frame in samples {
+                        let x = frame[ch];
+                        power += x * x;
+                        pk = pk.max(x.abs());
+                    }
+                    let rms = (power / samples.len() as f32).sqrt();
                     let lv = db_frac(rms, 54.0);
                     self.level[ch] = if lv > self.level[ch] { lv } else { self.level[ch] * 0.85 + lv * 0.15 };
                     let p = db_frac(pk, 54.0);
@@ -234,78 +249,103 @@ fn db_frac(a: f32, range: f32) -> f32 {
     ((20.0 * a.log10() + range) / range).clamp(0.0, 1.0)
 }
 
-/// Log-spaced band levels (0..1) of the latest FFT frames (interleaved stereo in).
-fn spectrum(stereo: &[f32], rate: f32) -> Vec<f32> {
-    let n = FFT;
-    let start = stereo.len() - n * 2;
-    let mut re: Vec<f32> = (0..n)
-        .map(|i| {
-            let m = 0.5 * (stereo[start + 2 * i] + stereo[start + 2 * i + 1]);
-            // Hann window.
-            let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (n - 1) as f32).cos();
-            m * w
-        })
-        .collect();
-    let mut im = vec![0.0f32; n];
-    fft(&mut re, &mut im);
-    let mag: Vec<f32> = (0..n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() / (n as f32 / 4.0)).collect();
-    let (lo, hi) = (LO_HZ, (rate / 2.0).min(18_000.0));
-    (0..BARS)
-        .map(|b| {
-            let f0 = lo * (hi / lo).powf(b as f32 / BARS as f32);
-            let f1 = lo * (hi / lo).powf((b + 1) as f32 / BARS as f32);
-            let (p0, p1) = (f0 / rate * n as f32, f1 / rate * n as f32);
-            let m = if p1 - p0 < 1.0 {
-                // Narrower than a bin (the bass): read the curve at the band's
-                // centre, so neighbouring bars don't repeat one bin as steps.
-                let c = ((p0 * p1).sqrt()).clamp(1.0, (n / 2 - 2) as f32);
-                let (i, t) = (c as usize, c.fract());
-                mag[i] * (1.0 - t) + mag[i + 1] * t
-            } else {
-                let k0 = (p0 as usize).clamp(1, n / 2 - 1);
-                let k1 = (p1.ceil() as usize).clamp(k0 + 1, n / 2);
-                mag[k0..k1].iter().fold(0.0f32, |a, &x| a.max(x))
-            };
-            // Tilt up the highs a little: music falls off with frequency.
-            db_frac(m * (1.0 + b as f32 / BARS as f32 * 3.0), 54.0)
-        })
-        .collect()
+/// One peak per slice, scaled by the peak over the whole window. Include
+/// any partial slice at the end in the scale, as in the original two passes.
+fn wave_levels(stereo: &[f32]) -> [f32; BARS] {
+    // A style switch can reuse the longer spectrum buffer for one frame.
+    let recent = &stereo[stereo.len().saturating_sub(SHORT_FRAMES * 2)..];
+    let (frames, _) = recent.as_chunks::<2>();
+    let mut levels = [0.0; BARS];
+    let mut top = 0.08f32;
+    for (i, chunk) in frames.chunks((frames.len() / BARS).max(1)).enumerate() {
+        let peak = chunk.iter().map(|[l, r]| 0.5 * (l + r).abs()).fold(0.0f32, f32::max);
+        top = top.max(peak);
+        if let Some(level) = levels.get_mut(i) {
+            *level = peak;
+        }
+    }
+    levels.map(|a| (a / top).min(1.0))
 }
 
-/// In-place iterative radix-2 FFT (len must be a power of two).
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = -std::f32::consts::TAU / len as f32;
-        let (wr, wi) = (ang.cos(), ang.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+/// Fixed-size radix-2 FFT. The Hann window and the complex rotations
+/// depend only on the FFT size. Keep them and the scratch space between frames.
+struct Spectrum {
+    window: Vec<f32>,
+    rotations: Vec<Vec<(f32, f32)>>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+impl Spectrum {
+    fn new() -> Self {
+        const { assert!(FFT.is_power_of_two()) };
+        let window = (0..FFT).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (FFT - 1) as f32).cos()).collect();
+        let rotations = (1..=FFT.ilog2()).map(|stage| {
+            let len = 1 << stage;
+            let angle = -std::f32::consts::TAU / len as f32;
+            let (wr, wi) = (angle.cos(), angle.sin());
+            let (mut cr, mut ci) = (1.0, 0.0);
+            (0..len / 2).map(|_| {
+                let pair = (cr, ci);
                 (cr, ci) = (cr * wr - ci * wi, cr * wi + ci * wr);
+                pair
+            }).collect()
+        }).collect();
+        Self { window, rotations, re: vec![0.0; FFT], im: vec![0.0; FFT] }
+    }
+
+    fn bands(&mut self, stereo: &[f32; FFT * 2], rate: f32) -> [f32; BARS] {
+        let Self { window, rotations, re, im } = self;
+        // Write directly in bit-reversed order for the first stage.
+        for (i, (frame, &w)) in stereo.as_chunks::<2>().0.iter().zip(window.iter()).enumerate() {
+            let j = i.reverse_bits() >> (usize::BITS - FFT.ilog2());
+            re[j] = 0.5 * (frame[0] + frame[1]) * w;
+        }
+        im.fill(0.0);
+        for stage in rotations {
+            let half = stage.len();
+            for (r, i) in re.chunks_exact_mut(half * 2).zip(im.chunks_exact_mut(half * 2)) {
+                let (ar, br) = r.split_at_mut(half);
+                let (ai, bi) = i.split_at_mut(half);
+                for (k, &(cr, ci)) in stage.iter().enumerate() {
+                    let (tr, ti) = (br[k] * cr - bi[k] * ci, br[k] * ci + bi[k] * cr);
+                    br[k] = ar[k] - tr;
+                    bi[k] = ai[k] - ti;
+                    ar[k] += tr;
+                    ai[k] += ti;
+                }
             }
         }
-        len <<= 1;
+        let mag = &mut re[..FFT / 2];
+        for (r, &i) in mag.iter_mut().zip(im.iter()) {
+            *r = (*r * *r + i * i).sqrt() / (FFT as f32 / 4.0);
+        }
+        band_levels(mag, rate)
     }
+}
+
+/// Log-spaced band levels (0..1). The output rate can change between tracks.
+fn band_levels(mag: &[f32], rate: f32) -> [f32; BARS] {
+    let n = FFT;
+    let (lo, hi) = (LO_HZ, (rate / 2.0).min(18_000.0));
+    std::array::from_fn(|b| {
+        let f0 = lo * (hi / lo).powf(b as f32 / BARS as f32);
+        let f1 = lo * (hi / lo).powf((b + 1) as f32 / BARS as f32);
+        let (p0, p1) = (f0 / rate * n as f32, f1 / rate * n as f32);
+        let m = if p1 - p0 < 1.0 {
+            // Narrower than a bin (the bass): read the curve at the band's
+            // centre, so neighbouring bars don't repeat one bin as steps.
+            let c = ((p0 * p1).sqrt()).clamp(1.0, (n / 2 - 2) as f32);
+            let (i, t) = (c as usize, c.fract());
+            mag[i] * (1.0 - t) + mag[i + 1] * t
+        } else {
+            let k0 = (p0 as usize).clamp(1, n / 2 - 1);
+            let k1 = (p1.ceil() as usize).clamp(k0 + 1, n / 2);
+            mag[k0..k1].iter().fold(0.0f32, |a, &x| a.max(x))
+        };
+        // Tilt up the highs a little: music falls off with frequency.
+        db_frac(m * (1.0 + b as f32 / BARS as f32 * 3.0), 54.0)
+    })
 }
 
 impl Crate {
@@ -348,33 +388,32 @@ impl Crate {
     /// A live style is showing over audio that is playing, or still settling
     /// to rest after a pause or stop: worth animating. ("Showing": drawn in
     /// the last 500 ms, longer than the 250 ms poll that redraws the app.)
-    pub(crate) fn viz_animating(&self) -> bool {
+    fn viz_animating(&self) -> bool {
         let v = self.viz.borrow();
         let playing = self.playback.engine.is_some() && self.playback.now.as_ref().is_some_and(|n| !n.paused && !n.finished);
         v.style.live() && v.drawn.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) && (playing || !v.at_rest())
     }
 
-    /// Repaint ~30 times a second while a live style animates.
-    pub(crate) fn start_viz_ticker(cx: &mut Context<Self>) {
+    /// Repaint at ~30 fps until the last live bar settles or disappears.
+    fn start_viz_ticker(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        if this.viz_animating() && !this.ui.palette {
-                            // Bars on the layer: only it repaints (the app is
-                            // cached beneath it). A live bar drawn in the app
-                            // (the compact tile): the app repaints. Under the
-                            // palette the bar holds still: nothing to do.
-                            let layered = !this.viz.borrow().live_bars.is_empty();
-                            match this.viz_layer.as_ref().filter(|_| layered) {
-                                Some(layer) => layer.update(cx, |_, cx| cx.notify()),
-                                None => cx.notify(),
-                            }
-                        }
-                    })
-                    .is_ok();
-                if !alive {
+                let ticking = this.update(cx, |this, cx| {
+                    if !this.viz_animating() || this.ui.palette {
+                        this.viz.borrow_mut().ticking = false;
+                        return false;
+                    }
+                    // The compact tile draws in the app. Otherwise only
+                    // the layer repaints, with the app cached beneath it.
+                    let layered = !this.viz.borrow().live_bars.is_empty();
+                    match this.viz_layer.as_ref().filter(|_| layered) {
+                        Some(layer) => layer.update(cx, |_, cx| cx.notify()),
+                        None => cx.notify(),
+                    }
+                    true
+                });
+                if !matches!(ticking, Ok(true)) {
                     break;
                 }
             }
@@ -389,8 +428,12 @@ impl Crate {
         let t = &theme;
         let mut v = self.viz.borrow_mut();
         v.drawn.set(Some(std::time::Instant::now()));
-        // (Not under the palette or another overlay: the layer would sit
-        // above its dimmed backdrop. The bar stays in place, still.)
+        // Playback, style and visibility changes redraw the bar. Start
+        // one timer here even when both the player and Now Playing draw it.
+        if !v.ticking && v.style.live() && !self.ui.palette && (self.playback.engine.is_some() || !v.at_rest()) {
+            v.ticking = true;
+            Self::start_viz_ticker(cx);
+        }
         // Not under the palette (the layer would sit above its dimmed
         // backdrop) or in the compact tile (which can clip the bar).
         let layered = v.style.live() && self.viz_layer.is_some() && !self.ui.palette && !self.ui.compact;
@@ -656,24 +699,14 @@ fn live_body(v: &Viz, t: &Theme, height: f32) -> gpui::AnyElement {
                 }))
                 .into_any_element(),
             Style::Wave => {
-                // Peak per slice of the latest ~45 ms, mirrored round the middle.
-                // The latest ~45 ms only.
-                let skip = v.buf.len().saturating_sub(2048 * 2) / 2;
-                let frames = v.buf.len() / 2 - skip;
-                let wave = &v.buf[skip * 2..];
-                let per = (frames / BARS).max(1);
-                // Auto-gain: scale to the window's peak (never boosting
-                // near-silence past a floor), so the shape is always readable.
-                let top = (0..frames).map(|f| 0.5 * (wave[2 * f] + wave[2 * f + 1]).abs()).fold(0.0f32, f32::max).max(0.08);
+                let levels = wave_levels(&v.buf);
                 div()
                     .size_full()
                     .flex()
                     .items_center()
                     .gap(px(1.5))
                     .children((0..BARS).map(|i| {
-                        let a = (i * per..((i + 1) * per).min(frames)).map(|f| 0.5 * (wave[2 * f] + wave[2 * f + 1]).abs()).fold(0.0f32, f32::max);
-                        let lv = (a / top).min(1.0);
-                        bar(2.0 + (height - 2.0) * lv, gradient(&st, i as f32 / BARS as f32))
+                        bar(2.0 + (height - 2.0) * levels[i], gradient(&st, i as f32 / BARS as f32))
                     }))
                     .into_any_element()
             }
@@ -754,14 +787,8 @@ fn paint_live(window: &mut gpui::Window, b: Bounds<Pixels>, v: &Viz, t: &Theme) 
             }
         }
         Style::Wave => {
-            let skip = v.buf.len().saturating_sub(2048 * 2) / 2;
-            let frames = v.buf.len() / 2 - skip;
-            let wave = &v.buf[skip * 2..];
-            let per = (frames / BARS).max(1);
-            let top = (0..frames).map(|f| 0.5 * (wave[2 * f] + wave[2 * f + 1]).abs()).fold(0.0f32, f32::max).max(0.08);
-            for i in 0..BARS {
-                let a = (i * per..((i + 1) * per).min(frames)).map(|f| 0.5 * (wave[2 * f] + wave[2 * f + 1]).abs()).fold(0.0f32, f32::max);
-                let h = (2.0 + (height - 2.0) * (a / top).min(1.0)).max(1.0);
+            for (i, level) in wave_levels(&v.buf).into_iter().enumerate() {
+                let h = (2.0 + (height - 2.0) * level).max(1.0);
                 quad(window, x0 + i as f32 * (bw + gap), y0 + (height - h) / 2.0, bw, h, gradient(&st, i as f32 / BARS as f32), 1.0);
             }
         }
@@ -785,6 +812,34 @@ fn paint_live(window: &mut gpui::Window, b: Bounds<Pixels>, v: &Viz, t: &Theme) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn waveform_scales_from_the_entire_recent_window() {
+        use super::{BARS, FFT, SHORT_FRAMES, wave_levels};
+        assert_eq!(wave_levels(&[]), [0.0; BARS]);
+        let mut input = vec![0.0; FFT * 2];
+        input[0] = 2.0; // Older than the waveform window.
+        let start = input.len() - SHORT_FRAMES * 2;
+        input[start] = -0.5;
+        input[FFT * 2 - 1] = 1.0; // Remainder after the 96 complete slices.
+        let levels = wave_levels(&input);
+        assert_eq!(levels[0], 0.5);
+        assert!(levels[1..].iter().all(|&x| x == 0.0));
+        assert_eq!(wave_levels(&[0.04, 0.04])[0], 0.5);
+    }
+
+    #[test]
+    fn spectrum_reuses_scratch_across_rate_changes_and_silence() {
+        use super::{BARS, FFT, Spectrum};
+        let mut analyzer = Spectrum::new();
+        let stereo = std::array::from_fn(|i| (std::f32::consts::TAU * (i / 2) as f32 / 48.0).sin() * 0.25);
+        let first = analyzer.bands(&stereo, 48_000.0);
+        let second = analyzer.bands(&stereo, 96_000.0);
+        assert_ne!(first, second);
+        assert_eq!(second, Spectrum::new().bands(&stereo, 96_000.0));
+        assert_eq!(analyzer.bands(&[0.0; FFT * 2], 8_000.0), [0.0; BARS]);
+        assert_eq!(analyzer.bands(&stereo, 48_000.0), first);
+    }
+
+    #[test]
     fn bass_bars_are_not_steps() {
         // A 70 Hz tone at 44.1 kHz: bars around it rise then fall with no run
         // of identical neighbours (one bin repeated).
@@ -793,7 +848,7 @@ mod tests {
             let v = 0.5 * (std::f32::consts::TAU * 70.0 * i as f32 / rate).sin();
             [v, v]
         }).collect();
-        let bands = super::spectrum(&stereo, rate);
+        let bands = super::Spectrum::new().bands(stereo.last_chunk().unwrap(), rate);
         let low = &bands[..20];
         let repeats = low.windows(2).filter(|w| (w[0] - w[1]).abs() < 1e-6 && w[0] > 0.0).count();
         assert_eq!(repeats, 0, "{low:?}");
@@ -809,7 +864,7 @@ mod tests {
             let s = (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin() * 0.5;
             [s, s]
         }).collect();
-        let bands = super::spectrum(&stereo, 48_000.0);
+        let bands = super::Spectrum::new().bands(stereo.last_chunk().unwrap(), 48_000.0);
         let top = bands.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         let lo = super::LO_HZ;
         let f0 = lo * (18_000.0f32 / lo).powf(top as f32 / super::BARS as f32);

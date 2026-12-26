@@ -1,8 +1,8 @@
 //! Ten-band graphic EQ (canvas: 31 Hz .. 16 kHz, ±12 dB): RBJ peaking
-//! biquads, one octave wide, run on the PipeWire RT thread. A preamp equal
-//! to the cascade's peak boost (at any rate the engine runs) takes off the
-//! steady-state boost, and a soft knee above 0.98 catches phase overshoot
-//! instead of a hard clip. All zero = bypassed, so playback stays bit-perfect.
+//! biquads, one octave wide, run on the PipeWire RT thread. The preamp
+//! offsets the peak boost measured across common sample rates. A soft knee
+//! above 0.98 catches phase overshoot. All zero = bypassed, so playback
+//! stays bit-perfect.
 
 pub const BANDS: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 const Q: f64 = std::f64::consts::SQRT_2;
@@ -18,21 +18,17 @@ pub fn peaking(f: f64, gain_db: f64, rate: f64) -> [f64; 5] {
 }
 
 /// The coefficient sets of the bands that run at `rate`.
-fn cascade(gains: &[f32; 10], rate: f64) -> Vec<[f64; 5]> {
-    (0..10).filter(|&i| gains[i] != 0.0 && (BANDS[i] as f64) < 0.45 * rate).map(|i| peaking(BANDS[i] as f64, gains[i] as f64, rate)).collect()
+fn cascade(gains: &[f32; 10], rate: f64) -> impl Iterator<Item = [f64; 5]> {
+    (0..10).filter(move |&i| gains[i] != 0.0 && (BANDS[i] as f64) < 0.45 * rate).map(move |i| peaking(BANDS[i] as f64, gains[i] as f64, rate))
 }
 
 /// The cascade's magnitude response in dB at `f`.
 #[cfg(test)]
 fn response_db(gains: &[f32; 10], f: f64, rate: f64) -> f64 {
-    response_of(&cascade(gains, rate), f, rate)
-}
-
-fn response_of(cascade: &[[f64; 5]], f: f64, rate: f64) -> f64 {
     let w = 2.0 * std::f64::consts::PI * f / rate;
     let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
     let mut db = 0.0;
-    for &[b0, b1, b2, a1, a2] in cascade {
+    for [b0, b1, b2, a1, a2] in cascade(gains, rate) {
         // |B(e^-jw)| / |A(e^-jw)|
         let (br, bi) = (b0 + b1 * c1 + b2 * c2, -(b1 * s1 + b2 * s2));
         let (ar, ai) = (1.0 + a1 * c1 + a2 * c2, -(a1 * s1 + a2 * s2));
@@ -41,27 +37,46 @@ fn response_of(cascade: &[[f64; 5]], f: f64, rate: f64) -> f64 {
     db
 }
 
-/// Rates the engine runs at (a stream matches its file's rate).
+/// Sample rates checked for headroom. Streams can also use other file rates.
 const RATES: [f64; 13] = [
     8_000.0, 11_025.0, 16_000.0, 22_050.0, 32_000.0, 44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0, 352_800.0, 384_000.0,
 ];
 
-/// Linear preamp that cancels the cascade's highest boost at any of the
-/// engine's rates (1.0 when it only cuts). Off the RT thread: ~8k evaluations.
-pub fn preamp(gains: &[f32; 10]) -> f32 {
-    let mut peak = 0.0f64;
-    for &rate in &RATES {
-        let c = cascade(gains, rate);
-        if c.is_empty() {
-            continue;
-        }
+const POINTS: usize = 1000;
+
+/// The same log-spaced frequencies for every slider position. Only build
+/// this on the first boost, on the caller's thread (never the RT callback).
+static GRID: std::sync::LazyLock<[Vec<[f64; 4]>; RATES.len()]> = std::sync::LazyLock::new(|| {
+    RATES.map(|rate| {
         let top = 20_000f64.min(0.49 * rate);
-        for i in 0..1000 {
-            let f = 20.0 * (top / 20.0).powf(i as f64 / 999.0);
-            peak = peak.max(response_of(&c, f, rate));
-        }
+        (0..POINTS).map(|i| {
+            let f = 20.0 * (top / 20.0).powf(i as f64 / (POINTS - 1) as f64);
+            let w = std::f64::consts::TAU * f / rate;
+            [w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin()]
+        }).collect()
+    })
+});
+
+/// Linear preamp that cancels the highest boost over the sampled rates
+/// and frequencies. Compute the squared response across the whole grid one
+/// band at a time. Multiplying power ratios avoids log10 per band and point.
+pub fn preamp(gains: &[f32; 10]) -> f32 {
+    if !gains.iter().any(|&g| g > 0.0) {
+        return 1.0;
     }
-    10f64.powf(-peak / 20.0) as f32
+    let mut peak = 1.0f64;
+    for (rate, grid) in RATES.into_iter().zip(GRID.iter()) {
+        let mut power = [1.0; POINTS];
+        for [b0, b1, b2, a1, a2] in cascade(gains, rate) {
+            for (p, &[c1, s1, c2, s2]) in power.iter_mut().zip(grid) {
+                let (br, bi) = (b0 + b1 * c1 + b2 * c2, b1 * s1 + b2 * s2);
+                let (ar, ai) = (1.0 + a1 * c1 + a2 * c2, a1 * s1 + a2 * s2);
+                *p *= (br * br + bi * bi) / (ar * ar + ai * ai);
+            }
+        }
+        peak = power.into_iter().fold(peak, f64::max);
+    }
+    peak.sqrt().recip() as f32
 }
 
 /// Under 0.98 untouched; above, bend smoothly toward 1.0 (phase shifts can
@@ -159,6 +174,27 @@ impl Eq {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preamp_matches_db_sweep_across_listed_rates() {
+        for gains in [
+            [12.0; 10],
+            [12.0, -12.0, 10.0, -9.0, 6.5, -4.0, 0.0, -2.5, 2.0, -7.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -5.0, 0.0, 7.0],
+            [-12.0; 10],
+        ] {
+            let mut peak = 0.0f64;
+            for rate in RATES {
+                let top = 20_000f64.min(0.49 * rate);
+                for i in 0..1000 {
+                    let f = 20.0 * (top / 20.0).powf(i as f64 / 999.0);
+                    peak = peak.max(response_db(&gains, f, rate));
+                }
+            }
+            let expected = 10f64.powf(-peak / 20.0) as f32;
+            assert!((preamp(&gains) - expected).abs() <= expected * f32::EPSILON);
+        }
+    }
 
     #[test]
     fn eq_math() {
