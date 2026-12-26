@@ -176,6 +176,209 @@ fn item() -> serde_json::Value {
     json!({"Id":"abcd","AlbumId":"ef","Album":"Music","Artists":["Band"],"Name":"The Song","Container":"flac","IndexNumber":2,"RunTimeTicks":20000000,"UserData":{"IsFavorite":true}})
 }
 #[tokio::test]
+async fn older_playlists_gain_order_index_and_load_only_requested_tracks() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE lists(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL);
+        CREATE TABLE members(id INTEGER PRIMARY KEY AUTOINCREMENT,list INTEGER REFERENCES lists ON DELETE CASCADE,pos INTEGER,track TEXT);
+        INSERT INTO lists(name) VALUES('Empty'),('Favorites');
+        INSERT INTO members(list,pos,track) VALUES(2,9,'broken'),(2,5,'{\"title\":\"Second\",\"duration_ms\":42}'),
+            (2,0,'{\"title\":\"First\",\"duration_ms\":100}');")?;
+    let lib = Library::new(Config { sources: vec![] }, false, db)?;
+    {
+        let db = lib.db.lock().unwrap();
+        let mut stmt = db.prepare("EXPLAIN QUERY PLAN SELECT id,track FROM members WHERE list=2 ORDER BY pos,id LIMIT 2")?;
+        let plan = stmt.query_map([], |row| row.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|line| line.contains("members_by_list_pos")), "{plan:?}");
+    }
+    let lists = lib.local_lists()?;
+    assert_eq!((lists[0].count, lists[1].count), (3, 0));
+    let limited = lib.playlist("src-p2", 2).await?;
+    assert_eq!((limited.title.as_str(), limited.count, limited.loaded, limited.duration_ms), ("Favorites", 3, 2, 142));
+    assert!(limited.capped);
+    assert_eq!(limited.item_ids, [3, 2]);
+    assert_eq!(limited.tracks[0].title, "First");
+    assert!(lib.playlist("src-p2", 3).await.is_err());
+    let zero = lib.playlist("src-p2", 0).await?;
+    assert!(zero.capped && zero.tracks.is_empty() && zero.count == 3);
+    assert!(!lib.playlist("src-p1", usize::MAX).await?.capped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tied_playlist_positions_keep_row_order_and_roll_back_failed_moves() -> Result<()> {
+    let lib = Library::new(Config { sources: vec![] }, false, Connection::open_in_memory()?)?;
+    lib.db.lock().unwrap().execute_batch(
+        "INSERT INTO lists(name) VALUES('Ties');
+         INSERT INTO members(list,pos,track) VALUES(1,0,'{}'),(1,0,'{}'),(1,1,'{}'),(1,2,'{}');",
+    )?;
+    let c = client(lib.clone());
+    let key = "src-p1";
+    c.move_playlist_item(key, 2, None).await?;
+    assert_eq!(c.playlist_detail(key, 10).await?.item_ids, [2, 1, 3, 4]);
+    lib.db.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER fail_move BEFORE UPDATE ON members WHEN OLD.id=4 BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+    )?;
+    assert!(c.move_playlist_item(key, 4, Some(2)).await.is_err());
+    let db = lib.db.lock().unwrap();
+    let distinct: usize = db.query_row("SELECT count(DISTINCT pos) FROM members", [], |r| r.get(0))?;
+    assert_eq!(distinct, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn jellyfin_rechecks_an_earlier_page_before_a_positional_move() -> Result<()> {
+    let row = |id: &str| json!({"PlaylistItemId":id});
+    let (url, server) = fixture(vec![
+        login(),
+        json!({"Id":"ab"}),
+        json!({"TotalRecordCount":4,"Items":[row("A"),row("B")]}),
+        json!({"TotalRecordCount":4,"Items":[row("C"),row("D")]}),
+        json!({"TotalRecordCount":4,"Items":[row("B"),row("A"),row("C"),row("D")]}),
+        json!({"TotalRecordCount":4,"Items":[row("A"),row("B")]}),
+        json!({"TotalRecordCount":4,"Items":[row("C"),row("D")]}),
+        json!({"TotalRecordCount":4,"Items":[row("A"),row("C")]}),
+    ]);
+    let provider = Config::login(url, "user".into(), "pw".into()).await?;
+    let Provider::Jellyfin(s) = &provider else { unreachable!() };
+    s.verify().await?;
+    let key = format!("{}-p123", provider.id());
+    let lib = Library::new(Config { sources: vec![provider] }, false, Connection::open_in_memory()?)?;
+    let id = |s: &str| u64::from_str_radix(&hash(s)[..16], 16).unwrap();
+    let c = client(lib);
+    // In the second case the moving track is still at index zero but the
+    // anchor has moved. A failed POST must not count as detecting this.
+    for (item, anchor) in [("D", "A"), ("A", "B")] {
+        let err = c.move_playlist_item(&key, id(item), Some(id(anchor))).await.unwrap_err();
+        assert!(err.to_string().starts_with("Playlist changed"), "{err}");
+    }
+    let requests = server.join().unwrap();
+    assert!(requests[4].starts_with("GET /base/Playlists/123/Items?userId=cd&startIndex=0&limit=4 "));
+    assert!(requests[7].starts_with("GET /base/Playlists/123/Items?userId=cd&startIndex=0&limit=2 "));
+    assert!(requests[1..].iter().all(|r| r.starts_with("GET ")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn jellyfin_partial_append_reports_the_confirmed_count() -> Result<()> {
+    let (url, server) = fixture(vec![login(), json!({"Id":"ab"}), json!({}), json!("restarting")]);
+    let provider = Config::login(url, "user".into(), "pw".into()).await?;
+    let Provider::Jellyfin(s) = &provider else { unreachable!() };
+    s.verify().await?;
+    let id = provider.id();
+    let lib = Library::new(Config { sources: vec![provider] }, false, Connection::open_in_memory()?)?;
+    lib.replace(&id, vec![jellyfin::entry(&id, &item())?])?;
+    lib.reload()?;
+    let keys = vec![format!("{id}-tabcd"); 101];
+    let err = client(lib).add_to_playlist(&format!("{id}-p123"), &keys).await.unwrap_err();
+    assert_eq!(server.join().unwrap().len(), 4);
+    assert!(err.to_string().contains("100 of 101"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_moves_match_vector_order_across_gaps_repeats_and_failed_edits() -> Result<()> {
+    let lib = Library::new(Config { sources: vec![] }, false, Connection::open_in_memory()?)?;
+    let c = client(lib.clone());
+    let song = jellyfin::entry("src-l00000000000000000000000000000000", &item())?;
+    let keys = vec![song.track.rating_key.clone(); 12];
+    *lib.data.write().unwrap() = Arc::new(Index::build(vec![song]));
+    let (key, _) = c.create_playlist("Repeats", &keys).await?;
+    let (other, _) = c.create_playlist("Other", &keys[..1]).await?;
+    let foreign = c.playlist_detail(&other, 1).await?.item_ids[0];
+    let mut ids = c.playlist_detail(&key, usize::MAX).await?.item_ids;
+    let removed = ids.remove(4);
+    c.remove_from_playlist(&key, removed).await?;
+    for (from, after) in
+        [(foreign, None), (removed, None), (ids[1], Some(ids[1])), (ids[2], Some(foreign)), (ids[2], Some(removed))]
+    {
+        assert!(c.move_playlist_item(&key, from, after).await.is_err());
+    }
+    assert_eq!(c.playlist_detail(&key, 100).await?.item_ids, ids);
+    let changes = || lib.db.lock().unwrap().total_changes();
+    let before = changes();
+    c.move_playlist_item(&key, ids[1], Some(ids[2])).await?;
+    ids.swap(1, 2);
+    assert_eq!(changes() - before, 2);
+    for from in 0..ids.len() {
+        for to in 0..ids.len() {
+            let item = ids.remove(from);
+            let after = to.checked_sub(1).map(|i| ids[i]);
+            ids.insert(to, item);
+            c.move_playlist_item(&key, item, after).await?;
+            assert_eq!(c.playlist_detail(&key, 100).await?.item_ids, ids);
+        }
+    }
+    c.add_to_playlist(&key, &keys[..1]).await?;
+    let saved = c.playlist_detail(&key, 100).await?;
+    assert_eq!(&saved.item_ids[..ids.len()], ids);
+    assert_eq!(saved.loaded, ids.len() + 1);
+    assert_eq!(c.playlist_detail(&other, 1).await?.item_ids, [foreign]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn jellyfin_limits_reads_but_checks_all_entries_before_an_edit() -> Result<()> {
+    let row = |id: &str| json!({"Id":"abc","Name":"Repeat","PlaylistItemId":id});
+    let first = json!({"TotalRecordCount":3,"Items":[row("first"),row("second")]});
+    let (url, server) = fixture(vec![
+        login(),
+        json!({"Id":"ab"}),
+        json!({"Name":"List"}),
+        first.clone(),
+        first.clone(),
+        json!({"TotalRecordCount":3,"Items":[row("first")]}),
+        first.clone(),
+        json!({"TotalRecordCount":4,"Items":[row("third"),row("fourth")]}),
+        first,
+        json!({"TotalRecordCount":3,"Items":[row("third")]}),
+        json!({"TotalRecordCount":3,"Items":[row("first"),row("second")]}),
+        json!({}),
+    ]);
+    let provider = Config::login(url, "user".into(), "pw".into()).await?;
+    let Provider::Jellyfin(s) = &provider else { unreachable!() };
+    s.verify().await?;
+    let key = format!("{}-p123", provider.id());
+    let lib = Library::new(Config { sources: vec![provider] }, false, Connection::open_in_memory()?)?;
+    let c = client(lib);
+    let d = c.playlist_detail(&key, 2).await?;
+    assert_eq!((d.count, d.loaded, d.capped), (3, 2, true));
+    assert_ne!(d.item_ids[0], d.item_ids[1]);
+    assert!(c.remove_from_playlist(&key, d.item_ids[0]).await.is_err());
+    assert!(c.move_playlist_item(&key, d.item_ids[1], None).await.is_err());
+    c.move_playlist_item(&key, d.item_ids[0], Some(d.item_ids[1])).await?;
+    let requests = server.join().unwrap();
+    assert!(requests[3].starts_with("GET /base/Playlists/123/Items?userId=cd&startIndex=0&limit=2 "));
+    assert!(requests[4..11].iter().all(|r| r.starts_with("GET ")));
+    assert!(requests[11].starts_with("POST /base/Playlists/123/Items/first/Move/1 "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_playlist_keeps_repeated_tracks_in_order_and_aborts_on_missing_metadata() -> Result<()> {
+    let lib = Library::new(Config { sources: vec![] }, true, Connection::open_in_memory()?)?;
+    let song = jellyfin::entry("src-l00000000000000000000000000000000", &item())?;
+    let local = song.track.rating_key.clone();
+    *lib.data.write().unwrap() = Arc::new(Index::build(vec![song]));
+    let track = json!({"MediaContainer":{"Metadata":[
+        {"ratingKey":"42","title":"Song","Media":[{"Part":[{"key":"/42"}]}]}
+    ]}});
+    let empty = json!({"MediaContainer":{"Metadata":[]}});
+    let unavailable = json!({"MediaContainer":{"Metadata":[{"ratingKey":"100","title":"Unavailable"}]}});
+    let (url, server) = fixture(vec![track.clone(), track, empty.clone(), unavailable, empty]);
+    let mut c = Client::new(url, "fixture".into());
+    c.sources = Some(lib.clone());
+    let keys = vec!["42".to_owned(), local.clone(), "42".to_owned(), local.clone()];
+    let (key, count) = c.create_playlist_chunked("Mixed", &keys).await?;
+    assert_eq!(count, 4);
+    assert!(c.add_to_playlist(&key, &[local.clone(), "99".to_owned()]).await.is_err());
+    assert!(c.add_to_playlist(&key, &[local, "100".to_owned()]).await.is_err());
+    let saved = c.playlist_tracks(&key, 10).await?;
+    assert_eq!(saved.into_iter().map(|t| t.rating_key).collect::<Vec<_>>(), keys);
+    assert_eq!(server.join().unwrap().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn jellyfin_checks_identity_before_sending_token_and_rejects_partial_lists() -> Result<()> {
     let (url, server) = fixture(vec![login(), json!({"Id":"ba"}), json!({"Id":"ab"}), json!({"TotalRecordCount":1,"Items":[]})]);
     let p = Config::login(url, "user".into(), "pw".into()).await?;

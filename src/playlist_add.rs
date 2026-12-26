@@ -157,7 +157,14 @@ impl Crate {
                         // Its page, open or in history, shows the new tracks.
                         this.refresh_playlist_page(&key, cx);
                     }
-                    Ok(Err(e)) => this.say(format!("Couldn't add to \u{201c}{title}\u{201d}: {e:#}")),
+                    Ok(Err(e)) => {
+                        this.say(format!("Couldn't add to \u{201c}{title}\u{201d}: {e:#}"));
+                        // Jellyfin may have accepted earlier batches of an append.
+                        if crate::providers::jelly(&key) {
+                            this.reload_playlists(cx);
+                            this.refresh_playlist_page(&key, cx);
+                        }
+                    }
                     Err(_) => {}
                 }
                 cx.notify();

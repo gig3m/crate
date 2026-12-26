@@ -313,7 +313,8 @@ impl Library {
         CREATE INDEX IF NOT EXISTS history_by_track ON history(id,played);
         CREATE INDEX IF NOT EXISTS history_by_date ON history(played DESC);
         CREATE TABLE IF NOT EXISTS lists(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT,list INTEGER REFERENCES lists ON DELETE CASCADE,pos INTEGER,track TEXT);")?;
+        CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT,list INTEGER REFERENCES lists ON DELETE CASCADE,pos INTEGER,track TEXT);
+        CREATE INDEX IF NOT EXISTS members_by_list_pos ON members(list,pos);")?;
         let lib = Arc::new(Self {
             sources: cfg.sources,
             db: Mutex::new(db),

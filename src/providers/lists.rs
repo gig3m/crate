@@ -1,6 +1,7 @@
 use super::routing::raw;
 use super::*;
 use crate::plex::PlaylistDetail;
+use futures_util::{StreamExt, stream};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -14,9 +15,7 @@ pub enum Edit<'a> {
 fn list_id(key: &str) -> Result<i64> {
     Ok(key.strip_prefix("src-p").context("Unknown playlist")?.parse()?)
 }
-fn detail(title: String, mut tracks: Vec<Track>, limit: usize) -> PlaylistDetail {
-    let count = tracks.len() as u64;
-    tracks.truncate(limit);
+fn detail(title: String, tracks: Vec<Track>, count: u64) -> PlaylistDetail {
     PlaylistDetail {
         title,
         count,
@@ -29,17 +28,103 @@ fn detail(title: String, mut tracks: Vec<Track>, limit: usize) -> PlaylistDetail
         ..Default::default()
     }
 }
-fn occurrence(v: &Value) -> Result<(u64, String)> {
+// Positions are ordered, not necessarily contiguous. Reuse a gap or an
+// outside position when possible. Otherwise shift just the crossed rows.
+fn move_member(tx: &rusqlite::Transaction<'_>, list: i64, item: u64, after: Option<u64>) -> Result<usize> {
+    // Older databases allow tied or NULL positions. Only repair the list if
+    // the move would have an ambiguous boundary, within the edit transaction.
+    let ambiguous: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM members WHERE list=?1 AND pos IS NULL)
+         OR EXISTS(SELECT 1 FROM members WHERE list=?1 AND pos IN
+                   (SELECT pos FROM members WHERE id IN (?2,?3)) GROUP BY pos HAVING count(*)>1)",
+        params![list, item, after],
+        |r| r.get(0),
+    )?;
+    if ambiguous {
+        tx.execute(
+            "WITH numbered AS MATERIALIZED (SELECT id,row_number() OVER (ORDER BY pos,id) AS slot FROM members WHERE list=?)
+             UPDATE members SET pos=numbered.slot FROM numbered WHERE members.id=numbered.id",
+            [list],
+        )?;
+    }
+    let position = |id: u64| -> Result<i64> {
+        tx.query_row("SELECT pos FROM members WHERE list=? AND id=?", params![list, id], |r| r.get(0)).context("Playlist changed")
+    };
+    let from = position(item)?;
+    let to = if let Some(prev) = after {
+        ensure!(prev != item, "Playlist changed");
+        let anchor = position(prev)?;
+        let next: Option<i64> =
+            tx.query_row("SELECT min(pos) FROM members WHERE list=? AND pos>?", params![list, anchor], |r| r.get(0))?;
+        let target = anchor.checked_add(1).context("Playlist position overflow")?;
+        if next == Some(from) {
+            return Ok(1);
+        }
+        if next != Some(target) {
+            target
+        } else if from < anchor {
+            tx.execute("UPDATE members SET pos=pos-1 WHERE list=? AND pos>? AND pos<=?", params![list, from, anchor])?;
+            anchor
+        } else {
+            tx.execute("UPDATE members SET pos=pos+1 WHERE list=? AND pos>? AND pos<?", params![list, anchor, from])?;
+            target
+        }
+    } else {
+        let first: i64 = tx.query_row("SELECT min(pos) FROM members WHERE list=?", [list], |r| r.get(0))?;
+        if first == from {
+            return Ok(1);
+        }
+        first.checked_sub(1).context("Playlist position overflow")?
+    };
+    Ok(tx.execute("UPDATE members SET pos=? WHERE list=? AND id=?", params![to, list, item])?)
+}
+
+fn occurrence(v: &Value) -> Result<(u64, &str)> {
     let entry = v["PlaylistItemId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
         .context("Missing playlist entry ID")?;
-    Ok((u64::from_str_radix(&hash(entry)[..16], 16)?, entry.into()))
+    Ok((u64::from_str_radix(&hash(entry)[..16], 16)?, entry))
 }
+
+// Jellyfin takes a numeric destination. Recheck positions from earlier pages
+// because an intervening reorder can leave the total and all IDs unchanged.
+async fn move_destination(
+    server: &jellyfin::Server,
+    base: &str,
+    rows: &[(u64, String)],
+    last_page: usize,
+    pos: usize,
+    after: Option<u64>,
+) -> Result<usize> {
+    let Some(prev) = after else { return Ok(0) };
+    let anchor = rows.iter().position(|r| r.0 == prev).context("Playlist changed")?;
+    ensure!(pos != anchor, "Playlist changed");
+    let start = anchor.min(pos);
+    if start < last_page {
+        // Both endpoints must come from one response. A pair of single-row
+        // requests could straddle another reorder. Reject incomplete spans.
+        let expected = &rows[start..=anchor.max(pos)];
+        let page = server
+            .get(&format!("{base}/Items?userId={}&startIndex={start}&limit={}", server.user, expected.len()))
+            .await?;
+        let items = page["Items"].as_array().context("Missing playlist items")?;
+        ensure!(
+            page["TotalRecordCount"] == rows.len()
+                && items.len() == expected.len()
+                && items.iter().zip(expected).all(|(v, (_, entry))| v["PlaylistItemId"].as_str() == Some(entry.as_str())),
+            "Playlist changed or Jellyfin did not return the full move range"
+        );
+    }
+    // Removing a row above the anchor also moves the anchor up one slot.
+    Ok(anchor + usize::from(pos > anchor))
+}
+
 impl Library {
     pub fn local_lists(&self) -> Result<Vec<Playlist>> {
         let db = self.db.lock().unwrap();
-        let mut stmt=db.prepare("SELECT lists.id,name,count(members.id) FROM lists LEFT JOIN members ON lists.id=list GROUP BY lists.id ORDER BY lists.id DESC")?;
+        let mut stmt =
+            db.prepare("SELECT id,name,(SELECT count(*) FROM members WHERE list=lists.id) FROM lists ORDER BY id DESC")?;
         Ok(stmt
             .query_map([], |r| {
                 Ok(Playlist {
@@ -62,34 +147,49 @@ impl Library {
         } else {
             list_id(key)?
         };
-        let pos: i64 = tx.query_row("SELECT coalesce(max(pos),-1)+1 FROM members WHERE list=?", [list], |r| r.get(0))?;
-        for (i, t) in tracks.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO members(list,pos,track) VALUES(?,?,?)",
-                params![list, pos + i as i64, serde_json::to_string(t)?],
-            )?;
+        let last: i64 = tx.query_row("SELECT coalesce(max(pos),-1) FROM members WHERE list=?", [list], |r| r.get(0))?;
+        let pos = last.checked_add(1).context("Playlist position overflow")?;
+        {
+            let mut insert = tx.prepare("INSERT INTO members(list,pos,track) VALUES(?,?,?)")?;
+            for (i, t) in tracks.iter().enumerate() {
+                let at = pos.checked_add(i as i64).context("Playlist position overflow")?;
+                insert.execute(params![list, at, serde_json::to_string(t)?])?;
+            }
         }
         tx.commit()?;
         Ok((format!("src-p{list}"), tracks.len() as u64))
     }
-    async fn items(&self, key: &str) -> Result<Vec<Value>> {
+    // Consume one Jellyfin page at a time. Playback only needs a prefix,
+    // but edits must validate occurrence IDs across the entire current list.
+    // Return the total and the starting position of the last page read.
+    async fn items(
+        &self,
+        key: &str,
+        limit: usize,
+        mut visit: impl FnMut(&Value, u64, &str) -> Result<()>,
+    ) -> Result<(u64, usize)> {
         let s = self.server(key)?;
-        let mut items = vec![];
+        let id = raw(key)?.1;
+        let mut offset = 0;
+        let mut count = None;
         let mut seen = HashSet::new();
         loop {
-            let page = s
-                .get(&format!("/Playlists/{}/Items?userId={}&startIndex={}&limit=500", raw(key)?.1, s.user, items.len()))
-                .await?;
-            let total = page["TotalRecordCount"].as_u64().context("Incomplete playlist")? as usize;
+            let size = (limit - offset).clamp(1, 500);
+            let page = s.get(&format!("/Playlists/{id}/Items?userId={}&startIndex={offset}&limit={size}", s.user)).await?;
+            let total = usize::try_from(page["TotalRecordCount"].as_u64().context("Incomplete playlist")?)?;
+            ensure!(*count.get_or_insert(total) == total, "Playlist changed");
             let rows = page["Items"].as_array().context("Missing playlist items")?;
-            ensure!(items.len() + rows.len() <= total && (!rows.is_empty() || items.len() == total), "Invalid playlist page");
-            for row in rows {
-                ensure!(seen.insert(occurrence(row)?.0), "Duplicate playlist entry ID");
-                items.push(row.clone());
+            ensure!(offset + rows.len() <= total && (!rows.is_empty() || offset == total), "Invalid playlist page");
+            for row in rows.iter().take(limit - offset) {
+                let (item, entry) = occurrence(row)?;
+                ensure!(seen.insert(item), "Duplicate playlist entry ID");
+                visit(row, item, entry)?;
             }
-            if items.len() == total {
-                return Ok(items);
+            let end = offset + rows.len();
+            if end >= limit || end == total {
+                return Ok((total as u64, offset));
             }
+            offset = end;
         }
     }
     pub async fn playlist(&self, key: &str, limit: usize) -> Result<PlaylistDetail> {
@@ -97,32 +197,46 @@ impl Library {
             let (source, id) = raw(key)?;
             let server = self.server(key)?;
             let info = server.get(&format!("/Items/{id}?userId={}", server.user)).await?;
+            let index = self.index();
             let mut tracks = vec![];
-            for v in self.items(key).await? {
-                let mut t = jellyfin::entry(source, &v)?.track;
-                if let Some(e) = self.index().entries.get(&t.rating_key) {
-                    t = e.track.clone();
-                }
-                t.playlist_item = occurrence(&v)?.0;
-                tracks.push(t);
-            }
-            return Ok(detail(info["Name"].as_str().unwrap_or("Playlist").into(), tracks, limit));
+            let (count, _) = self
+                .items(key, limit, |v, item, _| {
+                    let mut t = jellyfin::entry(source, v)?.track;
+                    if let Some(e) = index.entries.get(&t.rating_key) {
+                        t = e.track.clone();
+                    }
+                    t.playlist_item = item;
+                    tracks.push(t);
+                    Ok(())
+                })
+                .await?;
+            return Ok(detail(info["Name"].as_str().unwrap_or("Playlist").into(), tracks, count));
         }
         let id = list_id(key)?;
-        let db = self.db.lock().unwrap();
-        let title = db.query_row("SELECT name FROM lists WHERE id=?", [id], |r| r.get(0))?;
-        let mut stmt = db.prepare("SELECT id,track FROM members WHERE list=? ORDER BY pos")?;
-        let mut tracks = vec![];
-        for row in stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-            let (id, json) = row?;
-            let mut track: Track = serde_json::from_str(&json)?;
-            if let Some(e) = self.index().entries.get(&track.rating_key) {
-                track = e.track.clone()
+        let index = self.index();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let (title, count) =
+            tx.query_row("SELECT name,(SELECT count(*) FROM members WHERE list=lists.id) FROM lists WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get::<_, u64>(1)?))
+            })?;
+        let limit = limit.min(count as usize);
+        let mut tracks = Vec::with_capacity(limit);
+        {
+            let mut stmt = tx.prepare("SELECT id,track FROM members WHERE list=? ORDER BY pos,id LIMIT ?")?;
+            let mut rows = stmt.query(params![id, limit])?;
+            while let Some(row) = rows.next()? {
+                let mut track: Track = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                if let Some(e) = index.entries.get(&track.rating_key) {
+                    track = e.track.clone();
+                }
+                track.playlist_item = row.get(0)?;
+                tracks.push(track);
             }
-            track.playlist_item = id;
-            tracks.push(track);
         }
-        Ok(detail(title, tracks, limit))
+        tx.commit()?;
+        drop(db);
+        Ok(detail(title, tracks, count))
     }
     pub async fn edit(&self, key: &str, edit: Edit<'_>) -> Result<()> {
         if jelly(key) {
@@ -139,19 +253,22 @@ impl Library {
                     server.send(Method::DELETE, &format!("/Items/{id}"), None).await?;
                 }
                 op => {
-                    let mut rows = self.items(key).await?.iter().map(occurrence).collect::<Result<Vec<_>>>()?;
+                    let mut rows = vec![];
+                    let (_, last_page) = self
+                        .items(key, usize::MAX, |_, item, entry| {
+                            rows.push((item, entry.to_owned()));
+                            Ok(())
+                        })
+                        .await?;
                     let (item, after) = match op {
                         Edit::Remove(i) => (i, None),
                         Edit::Move(i, a) => (i, Some(a)),
                         _ => unreachable!(),
                     };
                     let pos = rows.iter().position(|r| r.0 == item).context("Playlist changed")?;
-                    let entry = rows.remove(pos).1;
+                    let entry = &rows[pos].1;
                     if let Some(after) = after {
-                        let to = match after {
-                            Some(prev) => rows.iter().position(|r| r.0 == prev).context("Playlist changed")? + 1,
-                            None => 0,
-                        };
+                        let to = move_destination(server, &base, &rows, last_page, pos, after).await?;
                         server.send(Method::POST, &format!("{base}/Items/{entry}/Move/{to}"), None).await?;
                     } else {
                         server.send(Method::DELETE, &format!("{base}/Items?entryIds={entry}"), None).await?;
@@ -167,23 +284,7 @@ impl Library {
             Edit::Rename(name) => tx.execute("UPDATE lists SET name=? WHERE id=?", params![name, id])?,
             Edit::Delete => tx.execute("DELETE FROM lists WHERE id=?", [id])?,
             Edit::Remove(item) => tx.execute("DELETE FROM members WHERE id=? AND list=?", params![item, id])?,
-            Edit::Move(item, after) => {
-                let mut order = tx
-                    .prepare("SELECT id FROM members WHERE list=? ORDER BY pos")?
-                    .query_map([id], |r| r.get::<_, u64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let from = order.iter().position(|v| *v == item).context("Playlist changed")?;
-                order.remove(from);
-                let to = match after {
-                    Some(prev) => order.iter().position(|v| *v == prev).context("Playlist changed")? + 1,
-                    None => 0,
-                };
-                order.insert(to, item);
-                for (pos, key) in order.iter().enumerate() {
-                    tx.execute("UPDATE members SET pos=? WHERE id=?", params![pos, key])?;
-                }
-                1
-            }
+            Edit::Move(item, after) => move_member(&tx, id, item, after)?,
         };
         ensure!(changed > 0, "Playlist changed");
         tx.commit()?;
@@ -205,11 +306,12 @@ impl Client {
         let mut lists = lib.local_lists()?;
         for provider in &lib.sources {
             let Provider::Jellyfin(s) = provider else { continue };
+            let source = provider.id();
             let start = lists.len();
             let Ok(data) =
                 s.get(&format!("/Items?userId={}&recursive=true&includeItemTypes=Playlist&fields=ChildCount", s.user)).await
             else {
-                if let Some(old) = lib.list_cache.lock().unwrap().get(&provider.id()) {
+                if let Some(old) = lib.list_cache.lock().unwrap().get(&source) {
                     lists.extend(old.clone());
                 }
                 continue;
@@ -222,14 +324,14 @@ impl Client {
                     continue;
                 };
                 lists.push(Playlist {
-                    rating_key: format!("{}-p{id}", provider.id()),
+                    rating_key: format!("{source}-p{id}"),
                     title: item["Name"].as_str().unwrap_or("Playlist").into(),
                     count: item["ChildCount"].as_u64().unwrap_or_default(),
-                    thumb: format!("{}-i{id}", provider.id()),
+                    thumb: format!("{source}-i{id}"),
                     smart: false,
                 });
             }
-            lib.list_cache.lock().unwrap().insert(provider.id(), lists[start..].to_vec());
+            lib.list_cache.lock().unwrap().insert(source, lists[start..].to_vec());
         }
         if let Some(old) = lib.list_cache.lock().unwrap().get("plex") {
             lists.extend(old.clone());
@@ -239,14 +341,20 @@ impl Client {
     pub async fn write_list(&self, title: Option<&str>, key: &str, keys: &[String]) -> Result<(String, u64)> {
         let lib = self.library()?;
         let index = lib.index();
+        // Mixed playlists need Plex metadata for each track or album. Overlap
+        // the reads, then consume each result in the original selection order.
+        let reads = (0..keys.len()).filter(|&i| !external(&keys[i])).map(|i| self.plex_list_item(&keys[i]));
+        let mut plex = stream::iter(reads).buffered(8);
         let mut tracks = vec![];
         for k in keys {
-            if let Some(e) = index.entries.get(k) {
+            if !external(k) {
+                let resolved = plex.next().await.context("Missing Plex item")??;
+                ensure!(!resolved.is_empty(), "No playable tracks for Plex item {k}");
+                tracks.extend(resolved);
+            } else if let Some(e) = index.entries.get(k) {
                 tracks.push(e.track.clone())
-            } else if external(k) {
-                tracks.extend(index.tracks(k)?)
             } else {
-                tracks.extend(self.plex_list_item(k).await?)
+                tracks.extend(index.tracks(k)?)
             }
         }
         ensure!(!tracks.is_empty(), "No tracks");
@@ -272,6 +380,7 @@ impl Client {
                 let id = resp["Id"].as_str().context("Missing playlist ID")?;
                 return Ok((format!("{}-p{id}", raw(first)?.0), ids.len() as u64));
             }
+            let mut confirmed = 0;
             for chunk in ids.chunks(100) {
                 server
                     .send(
@@ -279,7 +388,11 @@ impl Client {
                         &format!("/Playlists/{}/Items?ids={}&userId={}", raw(key)?.1, chunk.join(","), server.user),
                         None,
                     )
-                    .await?;
+                    .await
+                    .with_context(|| {
+                        format!("Jellyfin confirmed {confirmed} of {} tracks. Check the playlist before retrying", ids.len())
+                    })?;
+                confirmed += chunk.len();
             }
             return Ok((key.into(), ids.len() as u64));
         }
