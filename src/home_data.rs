@@ -176,7 +176,7 @@ impl Crate {
         let first = self.home.is_none();
         // Recently Added (or the hero) names an album added since the
         // library loaded: fetch the list again so its card opens.
-        let known = |k: &str| self.catalog.albums.iter().any(|a| a.rating_key == k);
+        let known = |k: &str| self.catalog.album_index(k).is_some();
         let missing = home
             .rows
             .iter()
@@ -247,7 +247,6 @@ impl Crate {
         if let Some((key, title)) = hub_click {
             self.open_hub_item("album", &key, &title, cx);
         }
-        self.request_mix_art();
         if !filters.is_empty() {
             let section = crate::section();
             let rx = plex_call(move |c| async move { c.mix_covers(&section, filters).await });
@@ -259,7 +258,6 @@ impl Crate {
                                 m.3 = c;
                             }
                         }
-                        this.request_mix_art();
                         cx.notify();
                     })
                     .ok();
@@ -287,26 +285,6 @@ impl Crate {
             .detach();
         }
         cx.notify();
-    }
-
-    /// Art for "Mixes for you": the mix artists' album covers and the mood
-    /// mixes' covers. Called when Home, the album list or mix covers arrive.
-    pub(crate) fn request_mix_art(&mut self) {
-        let Some(home) = self.home.as_ref() else { return };
-        let mut thumbs: Vec<String> = Crate::mix_artists(home)
-            .iter()
-            .flat_map(|(k, _)| self.catalog.albums.iter().filter(move |a| a.artist_key == *k).take(4).map(|a| a.thumb.clone()))
-            .collect();
-        thumbs.extend(home.mixes.iter().flat_map(|m| m.3.iter().map(|(th, _)| th.clone())));
-        // Collage filler: an album cover per sonically similar artist.
-        for (k, _) in Crate::mix_artists(home) {
-            if let Some(Some(sim)) = self.sonic_artists.get(&k) {
-                thumbs.extend(sim.iter().filter_map(|s| self.catalog.albums.iter().find(|a| a.artist_key == s.0)).map(|a| a.thumb.clone()));
-            }
-        }
-        for th in thumbs {
-            self.request_thumb(&th);
-        }
     }
 }
 

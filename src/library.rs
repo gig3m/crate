@@ -89,7 +89,7 @@ impl Crate {
         if self.lib_sort == LibSort::Added && self.lib_filters.is_empty() {
             let order = self.plex.sources.as_ref().and_then(|lib| {
                 let index = lib.index();
-                (!index.duplicates.is_empty()).then(|| self.catalog.albums.iter().enumerate()
+                (!index.duplicates.is_empty()).then(|| self.catalog.albums().iter().enumerate()
                     .filter_map(|(i,a)| (!index.duplicates.contains(&a.rating_key)).then_some(i)).collect())
             });
             self.catalog.set_order(order);
@@ -109,9 +109,7 @@ impl Crate {
                 }
                 match res {
                     Ok(keys) => {
-                        let pos: std::collections::HashMap<&str, usize> =
-                            this.catalog.albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
-                        let view = keys.iter().filter_map(|k| pos.get(k.as_str()).copied()).collect();
+                        let view = this.catalog.ordered_indices(&keys);
                         this.catalog.set_order(Some(view));
                         if matches!(this.view, crate::View::Library) {
                             this.ui.cursor = None;
@@ -254,8 +252,8 @@ impl Crate {
             .collect();
 
         let count = match self.catalog.order() {
-            Some(v) if !self.lib_filters.is_empty() || v.len() != self.catalog.albums.len() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums.len())),
-            _ => format!("{} albums", thousands(self.catalog.albums.len())),
+            Some(v) if !self.lib_filters.is_empty() || v.len() != self.catalog.albums().len() => format!("{} of {} match", thousands(v.len()), thousands(self.catalog.albums().len())),
+            _ => format!("{} albums", thousands(self.catalog.albums().len())),
         };
         div()
             .px(px(PAD_X))
@@ -619,7 +617,7 @@ impl Crate {
 
     /// The selected albums, in the order they were picked.
     fn selected_albums(&self) -> Vec<crate::plex::Album> {
-        self.ui.selection.iter().filter_map(|k| self.catalog.albums.iter().find(|a| &a.rating_key == k).cloned()).collect()
+        self.ui.selection.iter().filter_map(|k| self.catalog.album_by_key(k).cloned()).collect()
     }
 
     pub(crate) fn play_selection(&mut self, shuffle: bool, cx: &mut Context<Self>) {

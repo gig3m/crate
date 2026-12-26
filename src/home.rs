@@ -109,7 +109,7 @@ impl Crate {
             .border_color(rgb(t.border));
         match last {
             Some((album, at)) => {
-                let ix = self.catalog.albums.iter().position(|a| a.rating_key == album.rating_key);
+                let ix = self.catalog.album_index(&album.rating_key);
                 let art = if self.ui.content_w < 560.0 { 112.0 } else { 168.0 };
                 hero = hero.child(div().flex_none().shadow_lg().child(self.cover(&album.thumb, art, 6.0, t))).child(
                     div()
@@ -260,14 +260,14 @@ impl Crate {
                 let (title, desc, covers): (String, String, Vec<(String, String)>) = match &m {
                     Mix::Artist(key, name) => {
                         let mut covers: Vec<(String, String)> =
-                            self.catalog.albums.iter().filter(|a| a.artist_key == *key).take(4).map(|a| (a.thumb.clone(), a.rating_key.clone())).collect();
+                            self.catalog.artist_albums(key).take(4).map(|(_, a)| (a.thumb.clone(), a.rating_key.clone())).collect();
                         // Fill with the sonically similar artists' covers, then marks.
                         if let Some(Some(sim)) = self.sonic_artists.get(key) {
                             for s in sim {
                                 if covers.len() >= 4 {
                                     break;
                                 }
-                                if let Some(a) = self.catalog.albums.iter().find(|a| a.artist_key == s.0) {
+                                if let Some((_, a)) = self.catalog.artist_albums(&s.0).next() {
                                     covers.push((a.thumb.clone(), a.rating_key.clone()));
                                 }
                             }
@@ -293,7 +293,10 @@ impl Crate {
                     .gap(px(2.0))
                     .rounded(px(8.0))
                     .overflow_hidden()
-                    .children(covers.iter().map(|(th, k)| self.cover_or_mark(th, k, half, 0.0)));
+                    .children(covers.iter().map(|(th, k)| {
+                        self.request_thumb(th);
+                        self.cover_or_mark(th, k, half, 0.0)
+                    }));
                 div()
                     .id(("mix", i))
                     .w(px(card_w))

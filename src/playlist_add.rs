@@ -254,7 +254,7 @@ impl Crate {
 
     /// Default name for a playlist of the selected albums.
     pub(crate) fn selection_playlist_name(&self) -> String {
-        let first = self.ui.selection.first().and_then(|k| self.catalog.albums.iter().find(|a| &a.rating_key == k)).map(|a| a.title.clone()).unwrap_or_default();
+        let first = self.ui.selection.first().and_then(|k| self.catalog.album_by_key(k)).map(|a| a.title.clone()).unwrap_or_default();
         match self.ui.selection.len() {
             0 | 1 => first,
             n => format!("{first} + {} more", n - 1),

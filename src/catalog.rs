@@ -5,9 +5,11 @@ use crate::{
     startup_mark,
 };
 use gpui::{Context, Image, ImageFormat};
+use hashbrown::HashTable;
 use std::{
     cell::OnceCell,
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,14 +23,37 @@ struct PendingAlbum {
     play: Option<u64>,
 }
 
+// A malformed listing can repeat a key. Links open the first match,
+// while order and history remapping have always used the last one.
+struct Positions {
+    first: usize,
+    last: usize,
+}
+
+struct ArtistGroup {
+    first: usize,
+    count: usize,
+}
+
+// Each album links to the next by that artist in catalog order. This keeps
+// one flat array instead of allocating a key and a vector for every artist.
+struct Discographies {
+    groups: HashTable<ArtistGroup>,
+    next: Vec<usize>,
+}
+
 pub(crate) struct Catalog {
-    pub(crate) albums: Arc<Vec<Album>>,
+    positions: HashTable<Positions>,
+    key_hash: RandomState,
+    by_artist: OnceCell<Discographies>,
+    credits: OnceCell<hashbrown::HashMap<String, usize, RandomState>>,
+    tags: OnceCell<HashMap<String, usize>>,
+    albums: Arc<Vec<Album>>,
     total: usize,
     order: Option<Vec<usize>>,
     order_failed: bool,
     letters: [OnceCell<HashMap<char, usize>>; 2],
-    artist_cache: Vec<(String, String, usize)>,
-    artist_cache_dirty: bool,
+    artist_cache: OnceCell<Vec<(String, String, usize)>>,
     library_tx: mpsc::UnboundedSender<()>,
     pub(crate) library_fetching: bool,
     refresh_after: Option<Instant>,
@@ -43,8 +68,12 @@ impl Catalog {
             order: None,
             order_failed: false,
             letters: Default::default(),
-            artist_cache: Vec::new(),
-            artist_cache_dirty: true,
+            positions: HashTable::new(),
+            key_hash: RandomState::new(),
+            by_artist: OnceCell::new(),
+            credits: OnceCell::new(),
+            tags: OnceCell::new(),
+            artist_cache: OnceCell::new(),
             library_tx,
             library_fetching: true,
             refresh_after: None,
@@ -70,16 +99,33 @@ impl Catalog {
     /// until the server answers the new sort/filter request, even if it fails.
     pub(crate) fn replace(&mut self, albums: impl Into<Arc<Vec<Album>>>, history: &mut crate::navigation::History, view: &mut View) -> bool {
         let albums = albums.into();
-        let positions: HashMap<_, _> = albums.iter().enumerate().map(|(i, a)| (a.rating_key.as_str(), i)).collect();
-        let position = |ix: usize| self.albums.get(ix).and_then(|a| positions.get(a.rating_key.as_str()).copied());
-        if let Some(order) = &mut self.order {
-            *order = order.iter().copied().filter_map(position).collect();
+        // Store only offsets. The snapshot owns the keys, so retaining the
+        // remapping table doesn't require a second allocation per album.
+        let mut positions = HashTable::<Positions>::with_capacity(albums.len());
+        for (i, a) in albums.iter().enumerate() {
+            positions.entry(
+                self.key_hash.hash_one(&a.rating_key),
+                |p| albums[p.first].rating_key == a.rating_key,
+                |p| self.key_hash.hash_one(&albums[p.first].rating_key),
+            ).and_modify(|p| p.last = i).or_insert(Positions { first: i, last: i });
         }
+        let old = std::mem::replace(&mut self.albums, albums);
+        self.positions = positions;
+        let order = self.order.take();
+        let position = |ix: usize| old.get(ix).and_then(|a| self.positions(&a.rating_key).map(|p| p.last));
         let retained = history.remap(view, position);
-        self.albums = albums;
+        self.order = order.map(|ids| ids.into_iter().filter_map(position).collect());
         self.letters = Default::default();
-        self.artist_cache_dirty = true;
+        self.by_artist.take();
+        self.credits.take();
+        self.tags.take();
+        self.artist_cache.take();
         retained
+    }
+
+    /// Only replace() may swap the snapshot and its indexes.
+    pub(crate) fn albums(&self) -> &Arc<Vec<Album>> {
+        &self.albums
     }
 
     pub(crate) fn order(&self) -> Option<&[usize]> {
@@ -128,25 +174,97 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn artists(&mut self) -> &[(String, String, usize)] {
-        if self.artist_cache_dirty {
-            self.artist_cache = self.list_artists();
-            self.artist_cache_dirty = false;
-        }
-        &self.artist_cache
+    fn positions(&self, key: &str) -> Option<&Positions> {
+        self.positions.find(self.key_hash.hash_one(key), |p| self.albums[p.first].rating_key == key)
+    }
+
+    pub(crate) fn album_index(&self, key: &str) -> Option<usize> {
+        self.positions(key).map(|p| p.first)
+    }
+
+    pub(crate) fn album_by_key(&self, key: &str) -> Option<&Album> {
+        self.album_index(key).map(|i| &self.albums[i])
+    }
+
+    pub(crate) fn album_with_artist(&self, key: &str) -> Option<&Album> {
+        let p = self.positions(key)?;
+        self.albums[p.first..=p.last].iter().find(|a| a.rating_key == key && !a.artist_key.is_empty())
+    }
+
+    pub(crate) fn ordered_indices(&self, keys: &[String]) -> Vec<usize> {
+        keys.iter().filter_map(|key| self.positions(key).map(|p| p.last)).collect()
+    }
+
+    // Artist pages and mix covers need the unfiltered catalog order. Build
+    // each grouping only when a view first needs it for this snapshot.
+    fn discographies(&self) -> &Discographies {
+        self.by_artist.get_or_init(|| {
+            let mut groups = HashTable::<ArtistGroup>::new();
+            let mut next = vec![self.albums.len(); self.albums.len()];
+            for (i, a) in self.albums.iter().enumerate().rev() {
+                groups.entry(
+                    self.key_hash.hash_one(&a.artist_key),
+                    |g| self.albums[g.first].artist_key == a.artist_key,
+                    |g| self.key_hash.hash_one(&self.albums[g.first].artist_key),
+                ).and_modify(|g| {
+                    next[i] = g.first;
+                    g.first = i;
+                    g.count += 1;
+                }).or_insert(ArtistGroup { first: i, count: 1 });
+            }
+            Discographies { groups, next }
+        })
+    }
+
+    pub(crate) fn artist_albums(&self, key: &str) -> impl Iterator<Item = (usize, &Album)> {
+        let index = self.discographies();
+        let group = index.groups.find(self.key_hash.hash_one(key), |g| self.albums[g.first].artist_key == key);
+        let mut i = group.map_or(self.albums.len(), |g| g.first);
+        std::iter::from_fn(move || {
+            let album = self.albums.get(i)?;
+            let current = i;
+            i = index.next[i];
+            Some((current, album))
+        })
+    }
+
+    // Track credits must match exactly and point to a usable artist page.
+    pub(crate) fn credited_artist(&self, name: &str) -> Option<&Album> {
+        let credits = self.credits.get_or_init(|| {
+            let mut names = hashbrown::HashMap::default();
+            for (i, a) in self.albums.iter().enumerate() {
+                if !a.artist_key.is_empty() {
+                    names.entry_ref(a.artist.as_str()).or_insert(i);
+                }
+            }
+            names
+        });
+        credits.get(name).map(|&i| &self.albums[i])
+    }
+
+    // Similar-artist tags use the first match, ignoring only ASCII case.
+    pub(crate) fn tagged_artist(&self, name: &str) -> Option<&Album> {
+        let tags = self.tags.get_or_init(|| {
+            let mut tags = HashMap::new();
+            for (i, a) in self.albums.iter().enumerate() {
+                tags.entry(a.artist.to_ascii_lowercase()).or_insert(i);
+            }
+            tags
+        });
+        tags.get(&name.to_ascii_lowercase()).map(|&i| &self.albums[i])
     }
 
     /// Artists in the library (from the album list), sorted by name.
-    fn list_artists(&self) -> Vec<(String, String, usize)> {
-        let mut m: std::collections::HashMap<&str, (&str, usize)> = std::collections::HashMap::new();
-        for a in self.albums.iter() {
-            if !a.artist_key.is_empty() {
-                m.entry(a.artist_key.as_str()).or_insert((a.artist.as_str(), 0)).1 += 1;
-            }
-        }
-        let mut v: Vec<(String, String, usize)> = m.into_iter().map(|(k, (n, c))| (k.to_string(), n.to_string(), c)).collect();
-        v.sort_by_cached_key(|a| a.1.to_lowercase().trim_start_matches("the ").to_string());
-        v
+    pub(crate) fn artists(&self) -> &[(String, String, usize)] {
+        self.artist_cache.get_or_init(|| {
+            let mut v: Vec<_> = self.discographies().groups.iter()
+                .map(|g| (&self.albums[g.first], g.count))
+                .filter(|(a, _)| !a.artist_key.is_empty())
+                .map(|(a, count)| (a.artist_key.clone(), a.artist.clone(), count))
+                .collect();
+            v.sort_by_cached_key(|a| a.1.to_lowercase().trim_start_matches("the ").to_string());
+            v
+        })
     }
 
     pub(crate) fn cancel_pending(&mut self) {
@@ -276,9 +394,7 @@ impl Crate {
                                 if from == "local" { this.sync_upcoming(); }
                             }
                             this.search_catalog_changed(cx);
-                            // Mix collages read album covers: Home may have landed first.
-                            this.request_mix_art();
-                            // Same for an open artist page's Appears on covers.
+                            // An open artist page may have arrived before the album list.
                             if let View::Artist { key, .. } = &this.view {
                                 let key = key.clone();
                                 this.request_appears_art(&key);
@@ -297,7 +413,7 @@ impl Crate {
                             this.pump_offline(cx);
                             // Test hook: keep this album offline.
                             if let Ok(key) = std::env::var("CRATE_KEEP_OFFLINE")
-                                && let Some(album) = this.catalog.albums.iter().find(|a| a.rating_key == key).cloned()
+                                && let Some(album) = this.catalog.album_by_key(&key).cloned()
                             {
                                 this.with_tracks(album, cx, |this, album, tracks, cx| this.keep_offline(album, tracks, cx));
                             }
@@ -335,7 +451,7 @@ impl Crate {
                                 this.compute_sonic_path(cx);
                             }
                             if let Ok(k) = std::env::var("CRATE_SONIC_ALBUM")
-                                && let Some(a) = this.catalog.albums.iter().find(|a| a.rating_key == k).cloned()
+                                && let Some(a) = this.catalog.album_by_key(&k).cloned()
                             {
                                 this.open_album_sonic_mix(a, cx);
                             }
@@ -368,7 +484,7 @@ impl Crate {
                             } else {
                                 let find = |var: &str| {
                                     let key = std::env::var(var).ok()?;
-                                    this.catalog.albums.iter().position(|a| a.rating_key == key)
+                                    this.catalog.album_index(&key)
                                 };
                                 let (open, play) = (find("CRATE_OPEN_KEY"), find("CRATE_AUTOPLAY_KEY"));
                                 if let Some(ix) = open {
@@ -451,7 +567,7 @@ impl Crate {
         .detach();
     }
 
-    pub(crate) fn request_art(&mut self, album: &Album) {
+    pub(crate) fn request_art(&self, album: &Album) {
         self.request_thumb(&album.thumb);
     }
 
@@ -570,7 +686,7 @@ impl Crate {
     /// open or play, or say the album still isn't there.
     fn finish_pending_album(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.catalog.pending_album.take() else { return };
-        match self.catalog.albums.iter().position(|a| a.rating_key == p.key) {
+        match self.catalog.album_index(&p.key) {
             Some(ix) if p.play.is_some() => {
                 if p.play == Some(self.playback.play_intent) {
                     self.play_album(ix, cx);
@@ -597,24 +713,86 @@ fn art_retry_delay(attempt: u8) -> Option<Duration> {
 mod tests {
     use super::*;
 
+    fn record(key: &str, artist_key: &str, name: &str) -> Album {
+        Album {
+            rating_key: key.into(), artist_key: artist_key.into(), artist: name.into(),
+            title: String::new(), year: String::new(), thumb: String::new(), added_at: 0,
+        }
+    }
+
+    #[test]
+    fn links_and_order_keep_their_duplicate_key_rules() {
+        let mut catalog = Catalog::new(0, mpsc::unbounded_channel().0);
+        let mut history = crate::navigation::History::default();
+        let mut view = View::Library;
+        let albums = vec![record("a", "", "Unknown"), record("b", "other", "Other"), record("a", "band", "Band")];
+        catalog.replace(albums.clone(), &mut history, &mut view);
+        assert_eq!(catalog.album_index("a"), Some(0));
+        assert_eq!(catalog.album_by_key("a").unwrap().artist, "Unknown");
+        assert_eq!(catalog.album_with_artist("a").unwrap().artist_key, "band");
+        assert!(catalog.album_by_key("missing").is_none());
+        assert_eq!(catalog.ordered_indices(&["b".into(), "gone".into(), "a".into(), "b".into()]), [1, 2, 1]);
+        view = View::Album { ix: 0, tracks: None };
+        catalog.replace(albums, &mut history, &mut view);
+        assert!(matches!(view, View::Album { ix: 2, .. }));
+    }
+
+    #[test]
+    fn artist_links_use_exact_credits_and_ascii_insensitive_tags_in_catalog_order() {
+        let mut catalog = Catalog::new(0, mpsc::unbounded_channel().0);
+        let mut history = crate::navigation::History::default();
+        let mut view = View::Library;
+        let albums = vec![
+            record("1", "", "Guest"), record("2", "band", "GUEST"),
+            record("3", "solo", "Guest"), record("4", "band", "GUEST"), record("5", "e", "Été"),
+        ];
+        catalog.replace(albums, &mut history, &mut view);
+        catalog.set_order(Some(vec![3]));
+        assert_eq!(catalog.artist_albums("band").map(|(i, _)| i).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(catalog.credited_artist("Guest").unwrap().artist_key, "solo");
+        assert_eq!(catalog.credited_artist("GUEST").unwrap().artist_key, "band");
+        assert!(catalog.credited_artist("guest").is_none());
+        assert_eq!(catalog.tagged_artist("guest").unwrap().rating_key, "1");
+        assert!(catalog.tagged_artist("été").is_none());
+        assert_eq!(catalog.artists().len(), 3);
+        assert!(catalog.artists().contains(&("band".into(), "GUEST".into(), 2)));
+    }
+
+    #[test]
+    fn interleaved_discographies_follow_the_snapshot_through_table_growth() {
+        let mut catalog = Catalog::new(0, mpsc::unbounded_channel().0);
+        let mut history = crate::navigation::History::default();
+        let mut view = View::Library;
+        let mut albums: Vec<_> = (0..600).map(|i| record(&i.to_string(), &(i % 137).to_string(), "Artist")).collect();
+        for _ in 0..2 {
+            catalog.replace(albums.clone(), &mut history, &mut view);
+            assert_eq!(catalog.artists().len(), 137);
+            for (key, _, count) in catalog.artists() {
+                let got: Vec<_> = catalog.artist_albums(key).collect();
+                let expected: Vec<_> = albums.iter().enumerate().filter(|(_, a)| &a.artist_key == key).collect();
+                assert_eq!(got, expected);
+                assert_eq!(*count, got.len());
+            }
+            albums.reverse();
+        }
+    }
+
     #[test]
     fn same_size_replacement_refreshes_artists() {
         let mut catalog = Catalog::new(0, mpsc::unbounded_channel().0);
         let mut history = crate::navigation::History::default();
         let mut view = View::Library;
-        for name in ["Original", "Corrected"] {
-            let album = Album {
-                added_at: 0,
-                artist_key: "42".into(),
-                rating_key: "9".into(),
-                artist: name.into(),
-                year: String::new(),
-                thumb: String::new(),
-                title: String::new(),
-            };
-            catalog.replace(vec![album], &mut history, &mut view);
+        for (key, id, name) in [("9", "42", "Original"), ("9", "42", "Renamed"), ("7", "21", "Corrected")] {
+            catalog.replace(vec![record(key, id, name)], &mut history, &mut view);
             assert_eq!(catalog.artists()[0].1, name);
+            assert_eq!(catalog.credited_artist(name).unwrap().rating_key, key);
+            assert_eq!(catalog.tagged_artist(name).unwrap().artist_key, id);
+            assert_eq!(catalog.artist_albums(id).next().unwrap().1.artist, name);
         }
+        assert!(catalog.album_index("9").is_none());
+        assert!(catalog.tagged_artist("Original").is_none());
+        assert!(catalog.credited_artist("Renamed").is_none());
+        assert!(catalog.artist_albums("42").next().is_none());
     }
 
     #[test]

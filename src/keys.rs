@@ -138,7 +138,7 @@ impl Crate {
             _ if self.overlay_shown() => None,
             View::Library if !self.ui.selection.is_empty() => {
                 let key = self.ui.selection[0].clone();
-                let title = self.catalog.albums.iter().find(|a| a.rating_key == key).map(|a| a.title.clone()).unwrap_or_default();
+                let title = self.catalog.album_by_key(&key).map(|a| a.title.clone()).unwrap_or_default();
                 if self.ui.selection.len() > 1 {
                     // Plex radio takes one seed; say which one was used.
                     note = Some("radio starts from one album: the first marked".to_string());

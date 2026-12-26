@@ -86,7 +86,7 @@ impl Crate {
         let row_h = self.row_h();
         let Some(b) = self.diagnostics.bench.as_mut() else { return };
         // Wait for the library and the first screen of art before measuring.
-        if self.catalog.albums.is_empty() || self.art.len() < 12 {
+        if self.catalog.albums().is_empty() || self.art.len() < 12 {
             window.request_animation_frame();
             return;
         }
@@ -119,7 +119,7 @@ impl Crate {
 
     pub(crate) fn run_test_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Test hook: canvas key actions, 1.5 s apart, once the library is in.
-        if !self.catalog.albums.is_empty()
+        if !self.catalog.albums().is_empty()
             && let Some(keys) = self.diagnostics.test_keys.take()
         {
             cx.spawn_in(window, async move |this, cx| {
@@ -243,7 +243,7 @@ impl Crate {
                             k if k.starts_with("next:") || k.starts_with("queue:") => {
                                 let (next, key) =
                                     k.split_once(':').map(|(a, b)| (a == "next", b.to_string())).unwrap_or((false, String::new()));
-                                if let Some(album) = this.catalog.albums.iter().find(|a| a.rating_key == key).cloned() {
+                                if let Some(album) = this.catalog.album_by_key(&key).cloned() {
                                     let label = album.title.clone();
                                     this.with_tracks(album, cx, move |this, _a, tracks, cx| this.enqueue(tracks, next, label, cx));
                                 }
@@ -254,7 +254,7 @@ impl Crate {
                                 }
                             }
                             k if k.starts_with("play:") => {
-                                if let Some(ix) = this.catalog.albums.iter().position(|a| a.rating_key == k[5..]) {
+                                if let Some(ix) = this.catalog.album_index(&k[5..]) {
                                     this.play_album(ix, cx);
                                 }
                             }
@@ -284,7 +284,7 @@ impl Crate {
             .detach();
         }
         // Test hook: open the palette with a query once the library is in.
-        if !self.catalog.albums.is_empty()
+        if !self.catalog.albums().is_empty()
             && let Some(q) = self.diagnostics.test_search.take()
         {
             self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));

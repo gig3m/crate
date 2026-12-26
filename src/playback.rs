@@ -184,7 +184,7 @@ impl Crate {
 
     /// Play `track_key` in the context of its album.
     pub(crate) fn play_track_in_album(&mut self, album_key: &str, track_key: String, cx: &mut Context<Self>) {
-        let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
+        let Some(album) = self.catalog.album_by_key(album_key).cloned() else { return };
         self.request_art(&album);
         self.playback.play_intent += 1;
         let intent = self.playback.play_intent;

@@ -198,8 +198,7 @@ impl Crate {
         if key.is_empty() {
             return;
         }
-        let mine: Vec<Album> = self.catalog.albums.iter().filter(|a| a.artist_key == key).cloned().collect();
-        for a in &mine {
+        for (_, a) in self.catalog.artist_albums(&key) {
             self.request_art(a);
         }
         self.go(View::Artist { key: key.clone(), name, info: None });
@@ -286,7 +285,7 @@ impl Crate {
 
     pub(crate) fn open_hub_item(&mut self, kind: &str, key: &str, title: &str, cx: &mut Context<Self>) {
         match kind {
-            "album" => match self.catalog.albums.iter().position(|a| a.rating_key == key) {
+            "album" => match self.catalog.album_index(key) {
                 Some(ix) => self.open_album(ix, cx),
                 None => self.album_when_loaded(key, title, false, cx),
             },
@@ -317,12 +316,12 @@ mod tests {
     #[test]
     fn refresh_maps_open_and_saved_pages_by_key() {
         let mut h = History::default();
+        let mut catalog = Catalog::new(0, tokio::sync::mpsc::unbounded_channel().0);
+        catalog.replace(vec![album("a"), album("b"), album("c")], &mut h, &mut View::Library);
         let page = |ix| View::Album { ix, tracks: None };
         h.back.extend([page(0), View::Home, page(1)]);
         h.fwd.extend([page(1), page(2)]);
         let mut current = page(2);
-        let mut catalog = Catalog::new(0, tokio::sync::mpsc::unbounded_channel().0);
-        catalog.albums = vec![album("a"), album("b"), album("c")].into();
         catalog.set_order(Some(vec![2, 1, 0]));
         let new = vec![album("c"), album("a")];
         assert!(catalog.replace(new, &mut h, &mut current));

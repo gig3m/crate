@@ -73,10 +73,8 @@ impl Crate {
             return Vec::new();
         }
         let mut out: Vec<(usize, String)> = self
-            .catalog.albums
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.artist_key == album.artist_key && edition_base(&a.title) == base)
+            .catalog.artist_albums(&album.artist_key)
+            .filter(|(_, a)| edition_base(&a.title) == base)
             .map(|(i, a)| (i, edition_label(&a.title)))
             .collect();
         if out.len() < 2 {
@@ -84,11 +82,11 @@ impl Crate {
         }
         // Same title twice (e.g. two "Nine Lives"): tell them apart by year,
         // when the years differ (track counts show beside them anyway).
-        let snapshot: Vec<(String, String)> = out.iter().map(|(i, l)| (l.clone(), self.catalog.albums.get(*i).map(|a| a.year.clone()).unwrap_or_default())).collect();
+        let snapshot: Vec<(String, String)> = out.iter().map(|(i, l)| (l.clone(), self.catalog.albums().get(*i).map(|a| a.year.clone()).unwrap_or_default())).collect();
         for (i, l) in out.iter_mut() {
             let years: std::collections::HashSet<&String> = snapshot.iter().filter(|(x, _)| x == l).map(|(_, y)| y).collect();
             if years.len() > 1
-                && let Some(y) = self.catalog.albums.get(*i).map(|a| a.year.clone()).filter(|y| !y.is_empty())
+                && let Some(y) = self.catalog.albums().get(*i).map(|a| a.year.clone()).filter(|y| !y.is_empty())
             {
                 *l = format!("{l} · {y}");
             }
@@ -103,7 +101,7 @@ impl Crate {
         let keys: Vec<String> = self
             .editions(album)
             .iter()
-            .filter_map(|(i, _)| self.catalog.albums.get(*i))
+            .filter_map(|(i, _)| self.catalog.albums().get(*i))
             .map(|a| a.rating_key.clone())
             .filter(|k| self.edition_formats.get(k).is_none_or(|(n, f)| f.is_empty() && *n > 0))
             .collect();
@@ -577,7 +575,7 @@ impl Crate {
                 .gap(px(12.0))
                 .child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_size(px(11.0)).text_color(rgb(t.discovery)).child("SONICALLY SIMILAR"))
                 .child(div().flex().gap(px(12.0)).children(similar.into_iter().enumerate().map(|(i, a)| {
-                    let ix = self.catalog.albums.iter().position(|x| x.rating_key == a.rating_key);
+                    let ix = self.catalog.album_index(&a.rating_key);
                     div()
                         .id(("simalb", i))
                         .w(px(104.0))
@@ -600,7 +598,7 @@ impl Crate {
                 .gap(px(8.0))
                 .child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_size(px(11.0)).text_color(rgb(t.muted)).child("EDITIONS IN YOUR LIBRARY"))
                 .children(editions.into_iter().map(|(i, label)| {
-                    let a = self.catalog.albums.get(i).cloned();
+                    let a = self.catalog.albums().get(i).cloned();
                     let here = i == ix;
                     let (tracks, fmt) = a.as_ref().and_then(|a| self.edition_formats.get(&a.rating_key)).cloned().unwrap_or_default();
                     let text = match tracks {

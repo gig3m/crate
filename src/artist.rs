@@ -20,7 +20,7 @@ impl Crate {
             cx.notify();
             return;
         }
-        if let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == key).cloned() {
+        if let Some(album) = self.catalog.album_by_key(key).cloned() {
             self.playback.play_intent += 1;
             let intent = self.playback.play_intent;
             self.status = format!("Starting {title}…").into();
@@ -43,14 +43,13 @@ impl Crate {
             return;
         }
         // An artist's radio shares its page with Home's mix for that artist.
-        let id = if self.catalog.albums.iter().any(|a| a.artist_key == key) { format!("artist:{key}") } else { format!("radio:{key}") };
+        let id = if self.catalog.artist_albums(key).next().is_some() { format!("artist:{key}") } else { format!("radio:{key}") };
         self.play_mix(id, title, String::new(), crate::mix::MixSource::Radio(key.to_string()), cx);
     }
 
     pub(crate) fn artist_view(&self, key: &str, name: &str, info: Option<&ArtistInfo>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let name = if name.is_empty() { info.map(|i| i.title.clone()).unwrap_or_default() } else { name.to_string() };
-        let mut albums: Vec<(usize, Album)> =
-            self.catalog.albums.iter().enumerate().filter(|(_, a)| a.artist_key == key).map(|(i, a)| (i, a.clone())).collect();
+        let mut albums: Vec<_> = self.catalog.artist_albums(key).collect();
         albums.sort_by(|a, b| b.1.year.cmp(&a.1.year));
 
         // Header: two-layer ambient field from the photo's UltraBlur colors.
@@ -199,7 +198,7 @@ impl Crate {
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text_strong)).truncate().child(tr.title.clone()))
                             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child({
                                 let k = album_key.clone();
-                                let known = self.catalog.albums.iter().any(|a| a.rating_key == k);
+                                let known = self.catalog.album_index(&k).is_some();
                                 Self::link_text("al", album_title.clone(), cx, known.then_some(move |this: &mut Self, _: &gpui::ClickEvent, cx: &mut Context<Self>| this.open_album_key(&k, cx)))
                             })),
                     )
@@ -224,7 +223,7 @@ impl Crate {
         // Discography tabs (canvas): Albums / Singles & EPs / Live, from the
         // library's Format and Subformat tags (plus "Live at…" titles, since
         // live albums are often untagged). Only tabs with albums show.
-        let kinds = self.artist_kinds.get(key).cloned().flatten();
+        let kinds = self.artist_kinds.get(key).and_then(Option::as_ref);
         let kind_of = |a: &Album| -> usize {
             let t = a.title.to_lowercase();
             let live_title = t == "live"
@@ -319,22 +318,23 @@ impl Crate {
         let sonic: Vec<(String, String)> =
             self.sonic_artists.get(key).cloned().flatten().unwrap_or_default().into_iter().map(|(k, n, _)| (k, n)).collect();
         let sonic_label = !sonic.is_empty();
-        let tagged: Vec<(String, String)> = info
-            .map(|i| {
+        let similar = if sonic_label { sonic } else {
+            info.map(|i| {
                 i.similar
                     .iter()
-                    .filter_map(|s| self.catalog.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| (a.artist_key.clone(), a.artist.clone())))
+                    .filter_map(|s| self.catalog.tagged_artist(s).map(|a| (a.artist_key.clone(), a.artist.clone())))
                     .take(6)
                     .collect()
             })
-            .unwrap_or_default();
-        let similar = if sonic_label { sonic } else { tagged };
+            .unwrap_or_default()
+        };
         let label = |s: &'static str, c: u32| div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_size(px(11.0)).text_color(rgb(c)).child(s);
         let sim_cards: Vec<_> = similar
             .into_iter()
             .enumerate()
             .map(|(i, (k, n))| {
                 let thumb = sonic_thumbs.get(&k).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| format!("/library/metadata/{k}/thumb"));
+                self.request_thumb(&thumb);
                 let face = self.cover_image(&thumb, "", 92.0, 46.0).into_any_element();
                 let n2 = n.clone();
                 div()
@@ -351,10 +351,10 @@ impl Crate {
             })
             .collect();
         // Appears on (canvas): albums by others with tracks credited to this artist.
-        let appears: Vec<(usize, Album)> = self
+        let appears: Vec<(usize, &Album)> = self
             .appears_on
             .get(key)
-            .map(|v| v.iter().filter_map(|k| self.catalog.albums.iter().position(|a| a.rating_key == *k).map(|ix| (ix, self.catalog.albums[ix].clone()))).take(6).collect())
+            .map(|v| v.iter().filter_map(|k| self.catalog.album_index(k).map(|ix| (ix, &self.catalog.albums()[ix]))).take(6).collect())
             .unwrap_or_default();
         let aside = div()
             .w(px(340.0))
@@ -402,7 +402,7 @@ impl Crate {
                                                 .flex()
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(t.muted))
-                                                .child(Self::album_artist_link("ar", &a, cx))
+                                                .child(Self::album_artist_link("ar", a, cx))
                                                 .when(!a.year.is_empty(), |d| d.child(div().flex_none().whitespace_nowrap().child(format!("\u{a0}·\u{a0}{}", a.year)))),
                                         ),
                                 )
@@ -481,11 +481,11 @@ impl Crate {
     }
 
     /// Covers for an artist's Appears on albums (when they or the album list arrive).
-    pub(crate) fn request_appears_art(&mut self, key: &str) {
-        let thumbs: Vec<String> =
-            self.appears_on.get(key).map(|v| v.iter().filter_map(|k| self.catalog.albums.iter().find(|a| a.rating_key == *k)).take(6).map(|a| a.thumb.clone()).collect()).unwrap_or_default();
-        for th in thumbs {
-            self.request_thumb(&th);
+    pub(crate) fn request_appears_art(&self, key: &str) {
+        if let Some(keys) = self.appears_on.get(key) {
+            for a in keys.iter().filter_map(|k| self.catalog.album_by_key(k)).take(6) {
+                self.request_art(a);
+            }
         }
     }
 
@@ -531,20 +531,10 @@ impl Crate {
     }
 
     /// Art the artist page needs once its info arrives.
-    pub(crate) fn request_artist_art(&mut self, info: &ArtistInfo) {
-        self.request_thumb(&info.thumb.clone());
-        let thumbs: Vec<String> = info.popular.iter().take(5).map(|p| p.0.thumb.clone()).collect();
-        for th in thumbs {
-            self.request_thumb(&th);
-        }
-        let keys: Vec<String> = info
-            .similar
-            .iter()
-            .filter_map(|s| self.catalog.albums.iter().find(|a| a.artist.eq_ignore_ascii_case(s)).map(|a| a.artist_key.clone()))
-            .take(6)
-            .collect();
-        for k in keys {
-            self.request_thumb(&format!("/library/metadata/{k}/thumb"));
+    pub(crate) fn request_artist_art(&self, info: &ArtistInfo) {
+        self.request_thumb(&info.thumb);
+        for (t, ..) in info.popular.iter().take(5) {
+            self.request_thumb(&t.thumb);
         }
     }
 }

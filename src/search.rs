@@ -180,7 +180,7 @@ impl Crate {
         }
         let query = query.to_owned();
         let generation = self.results.generation;
-        let albums = self.catalog.albums.clone();
+        let albums = self.catalog.albums().clone();
         let index = self.results.index.clone();
         let snapshot = index.clone();
         let sources = self.plex.sources.as_ref().map(|lib|lib.index());
@@ -248,7 +248,7 @@ impl Crate {
             self.ui.now_playing = false;
         }
         match h.kind.as_str() {
-            "album" => match self.catalog.albums.iter().position(|a| a.rating_key == h.rating_key) {
+            "album" => match self.catalog.album_index(&h.rating_key) {
                 Some(ix) => self.open_album(ix, cx),
                 None => self.album_when_loaded(&h.rating_key, &h.title, false, cx),
             },
@@ -256,7 +256,7 @@ impl Crate {
                 self.open_artist(h.rating_key.clone(), h.title.clone(), cx);
             }
             "track" => {
-                if let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == h.parent_key).cloned() {
+                if let Some(album) = self.catalog.album_by_key(&h.parent_key).cloned() {
                     let key = h.rating_key.clone();
                     self.request_art(&album);
                     self.with_tracks(album, cx, move |this, album, tracks, cx| {

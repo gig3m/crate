@@ -162,7 +162,7 @@ impl Crate {
                     .child({
                         // The source's name opens its page (mix, playlist or album).
                         let (ck, title) = (ck.clone(), n.context.clone());
-                        let opens = ck.starts_with("mix:") || ck.starts_with("playlist:") || self.catalog.albums.iter().any(|a| a.rating_key == ck);
+                        let opens = ck.starts_with("mix:") || ck.starts_with("playlist:") || self.catalog.album_index(&ck).is_some();
                         div()
                             .id("np-context")
                             .text_size(px(14.0))
@@ -179,7 +179,7 @@ impl Crate {
                                     } else if let Some(key) = ck.strip_prefix("playlist:") {
                                         let t = title.strip_suffix(" (shuffled)").unwrap_or(&title).to_string();
                                         this.open_playlist(key.to_string(), t, cx);
-                                    } else if let Some(ix) = this.catalog.albums.iter().position(|a| a.rating_key == ck) {
+                                    } else if let Some(ix) = this.catalog.album_index(&ck) {
                                         this.open_album(ix, cx);
                                     }
                                     cx.notify();
@@ -265,11 +265,11 @@ impl Crate {
         };
         // The artist link: the track's own artist when the library has them
         // (compilations, soundtracks), else the album's.
-        let album_artist = || (self.catalog.albums.iter().find(|a| a.rating_key == tr.album_key).map(|a| a.artist_key.clone()), tr.album_artist.clone());
+        let album_artist = || (self.catalog.album_by_key(&tr.album_key).map(|a| a.artist_key.clone()), tr.album_artist.clone());
         let (ak, an) = if tr.artist == tr.album_artist || tr.album_artist.is_empty() {
             album_artist()
         } else {
-            match self.catalog.albums.iter().find(|a| a.artist == tr.artist && !a.artist_key.is_empty()) {
+            match self.catalog.credited_artist(&tr.artist) {
                 Some(a) => (Some(a.artist_key.clone()), tr.artist.clone()),
                 None => album_artist(),
             }

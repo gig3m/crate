@@ -1213,6 +1213,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-linux",
  "gpui-pre-platform",
+ "hashbrown 0.17.1",
  "indexmap",
  "log",
  "mpris-server",

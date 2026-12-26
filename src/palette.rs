@@ -186,7 +186,7 @@ impl Crate {
     fn activate_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             Item::Hit(h) if h.kind == "album" => {
-                match self.catalog.albums.iter().position(|a| a.rating_key == h.rating_key) {
+                match self.catalog.album_index(&h.rating_key) {
                     Some(ix) => self.play_album(ix, cx),
                     None => self.album_when_loaded(&h.rating_key, &h.title, true, cx),
                 }
@@ -254,7 +254,7 @@ impl Crate {
         match item {
             Item::Hit(h) if h.kind == "album" || h.kind == "track" => {
                 let album_key = if h.kind == "album" { h.rating_key.clone() } else { h.parent_key.clone() };
-                let Some(album) = self.catalog.albums.iter().find(|a| a.rating_key == album_key).cloned() else { return };
+                let Some(album) = self.catalog.album_by_key(&album_key).cloned() else { return };
                 self.request_art(&album);
                 let (track, label) = (if h.kind == "track" { Some(h.rating_key.clone()) } else { None }, h.title.clone());
                 self.with_tracks(album, cx, move |this, _album, tracks, cx| {

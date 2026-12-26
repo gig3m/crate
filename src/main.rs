@@ -501,9 +501,7 @@ impl Crate {
     /// album's. `(key, name)`; None when that artist isn't in the library.
     pub(crate) fn track_artist(&self, tr: &Track) -> Option<(String, String)> {
         let album_artist = || {
-            self.catalog.albums
-                .iter()
-                .find(|a| a.rating_key == tr.album_key && !a.artist_key.is_empty())
+            self.catalog.album_with_artist(&tr.album_key)
                 .map(|a| (a.artist_key.clone(), a.artist.clone()))
         };
         if tr.artist.is_empty() || tr.artist == tr.album_artist || tr.album_artist.is_empty() {
@@ -511,9 +509,7 @@ impl Crate {
         }
         // Not the album's artist and not in the library: no page to open
         // (falling back to the album's would link "Foo" to Various Artists).
-        self.catalog.albums
-            .iter()
-            .find(|a| a.artist == tr.artist && !a.artist_key.is_empty())
+        self.catalog.credited_artist(&tr.artist)
             .map(|a| (a.artist_key.clone(), tr.artist.clone()))
     }
 
@@ -532,7 +528,7 @@ impl Crate {
 
     /// Open an album by key from a name in a list.
     pub(crate) fn open_album_key(&mut self, album_key: &str, cx: &mut Context<Self>) {
-        let Some(ix) = self.catalog.albums.iter().position(|a| a.rating_key == album_key) else { return };
+        let Some(ix) = self.catalog.album_index(album_key) else { return };
         self.ui.now_playing = false;
         self.ui.refocus = true;
         if matches!(&self.view, View::Album { ix: cur, .. } if *cur == ix) {
@@ -575,7 +571,7 @@ impl Crate {
     /// A track's album title, linked to the album's page.
     pub(crate) fn album_link(&self, id: impl Into<gpui::SharedString>, tr: &Track, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let key = tr.album_key.clone();
-        let known = !key.is_empty() && self.catalog.albums.iter().any(|a| a.rating_key == key);
+        let known = !key.is_empty() && self.catalog.album_index(&key).is_some();
         Self::link_text(id, tr.album_title.clone(), cx, known.then_some(move |this: &mut Self, _: &gpui::ClickEvent, cx: &mut Context<Self>| this.open_album_key(&key, cx)))
     }
 

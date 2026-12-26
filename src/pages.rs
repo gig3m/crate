@@ -346,7 +346,7 @@ impl Crate {
                             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text_strong)).truncate().child(a.title.clone()))
                             .child(div().text_size(px(12.0)).text_color(rgb(t.muted)).truncate().child(a.artist.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ix) = this.catalog.albums.iter().position(|x| x.rating_key == open_key) {
+                                if let Some(ix) = this.catalog.album_index(&open_key) {
                                     this.open_album(ix, cx);
                                 } else if let Some(tracks) = this.offline_tracks(&open_key) {
                                     // The disposable library cache may be missing on first offline launch.

@@ -46,17 +46,8 @@ impl Crate {
             let res = rx.await;
             this.update(cx, |this, cx| match res {
                 Ok(Ok(list)) => {
-                    // Not the artist itself; photos by the thumb the cards look up.
+                    // The artist and mix cards request only the covers they draw.
                     let list: Vec<ArtistRef> = list.into_iter().filter(|(k, _, _)| *k != key).take(6).collect();
-                    for (k, _, th) in &list {
-                        // The card falls back to the bare thumb path when Plex gave none.
-                        let th = if th.is_empty() { format!("/library/metadata/{k}/thumb") } else { th.clone() };
-                        this.request_thumb(&th);
-                        // An album cover each too (artist mix collages fill with these).
-                        if let Some(t) = this.catalog.albums.iter().find(|a| a.artist_key == *k).map(|a| a.thumb.clone()) {
-                            this.request_thumb(&t);
-                        }
-                    }
                     this.sonic_artists.insert(key, Some(list));
                     cx.notify();
                 }
