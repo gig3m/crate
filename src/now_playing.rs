@@ -36,25 +36,71 @@ fn day(ts: i64) -> String {
     format!("{} {d}, {y}", M[(m - 1) as usize])
 }
 
+pub(crate) enum PlayerColors {
+    Loading,
+    Ready(Option<[u32; 4]>),
+    Failed,
+}
+
 impl Crate {
-    pub(crate) fn now_playing_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Only the full and compact players draw this background. Reuse an
+    /// open album's colors or load its Plex header once per album.
+    pub(crate) fn playing_colors(&mut self, cx: &mut Context<Self>) -> Option<[u32; 4]> {
+        let now = self.playback.now.as_ref()?;
+        let key = &now.tracks.get(now.idx)?.album_key;
+        if key.is_empty() || crate::providers::external(key) {
+            return None;
+        }
+        if let Some(Some(detail)) = self.album_detail.get(key) {
+            return detail.blur;
+        }
+        match self.player_colors.get(key) {
+            Some(PlayerColors::Ready(colors)) => return *colors,
+            Some(PlayerColors::Loading | PlayerColors::Failed) => return None,
+            None => {}
+        }
+        if self.album_detail.contains_key(key) || self.plex.endpoint().is_none() {
+            return None;
+        }
+        let album = key.clone();
+        self.player_colors.insert(album.clone(), PlayerColors::Loading);
+        let rx = crate::plex_call(move |c| async move { c.album_colors(&album).await });
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let state = match rx.await {
+                Ok(Ok(colors)) => PlayerColors::Ready(colors),
+                Ok(Err(e)) => {
+                    eprintln!("[crate] album colors {key}: {e:#}");
+                    PlayerColors::Failed
+                }
+                Err(_) => PlayerColors::Failed,
+            };
+            this.update(cx, |this, cx| {
+                this.player_colors.insert(key, state);
+                cx.notify();
+            }).ok();
+        }).detach();
+        None
+    }
+
+    pub(crate) fn now_playing_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let blur = self.playing_colors(cx);
         let Some(n) = self.playback.now.as_ref() else {
             return div().size_full().bg(rgb(t.base)).into_any_element();
         };
         let tr = &n.tracks[n.idx];
-        let detail = self.track_detail.get(&tr.rating_key).cloned().flatten();
-        let blur = self.album_detail.get(&tr.album_key).cloned().flatten().and_then(|d| d.blur);
+        let detail = self.track_detail.get(&tr.rating_key).and_then(Option::as_ref);
         let (c1, c2) = match blur {
             Some(b) => (mix(b[1], t.base, 0.45), mix(b[3], t.base, 0.25)),
             None => (mix(t.base, t.discovery, 0.25), mix(t.base, t.accent, 0.2)),
         };
         let paused = n.paused || n.finished;
-        let lyrics = detail.as_ref().map(|d| d.lyrics.clone()).unwrap_or_default();
+        let lyrics = detail.map(|d| d.lyrics.as_slice()).unwrap_or_default();
         // Without lyrics (none, or turned off) the cover takes the middle,
         // sized to the window.
         // While a new track's detail loads, keep the last track's layout
         // (no jump to the big cover and back).
-        let has_lyrics = match detail.as_ref() {
+        let has_lyrics = match detail {
             Some(_) => {
                 self.ui.np_had_lyrics.set(!lyrics.is_empty());
                 !lyrics.is_empty()
@@ -197,8 +243,8 @@ impl Crate {
         let cover = self.cover_image(&tr.thumb, "", art, 12.0).into_any_element();
         let len = tr.duration_ms;
         let frac = if len > 0 { (n.elapsed_ms as f32 / len as f32).min(1.0) } else { 0.0 };
-        let levels = detail.as_ref().map(|d| d.levels.clone()).filter(|l| !l.is_empty());
-        let bars = self.track_viz("np-bar", 40.0, frac, len, levels.as_ref(), cx);
+        let levels = detail.map(|d| &d.levels).filter(|l| !l.is_empty());
+        let bars = self.track_viz("np-bar", 40.0, frac, len, levels, cx);
         // While dragging to seek, the times show where the drop would land.
         let shown_ms = self.viz.borrow().drag.map(|f| (f as f64 * len as f64) as u64).unwrap_or(n.elapsed_ms);
         let np_stars = {
@@ -361,7 +407,7 @@ impl Crate {
                         .on_click(cx.listener(move |this, _, _, cx| this.transport(Transport::SetPosition(ms), cx)))
                 })
                 .collect();
-            let by = detail.as_ref().map(|d| d.lyrics_by.clone()).unwrap_or_default();
+            let by = detail.map(|d| d.lyrics_by.as_str()).unwrap_or_default();
             div()
                 .flex_1()
                 .min_w_0()
@@ -516,16 +562,16 @@ impl Crate {
             }
             1 => {
                 let fmt = n.formats.get(&n.idx).copied();
-                let codec = detail.as_ref().map(|d| d.codec.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "Audio".into());
+                let codec = detail.map(|d| d.codec.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "Audio".into());
                 let tx = n.transcoded.get(&n.idx).copied();
                 let source = match fmt {
                     // The decoder sees Plex's Opus, not the file: describe the file.
                     _ if tx.is_some() => {
-                        let kbps = detail.as_ref().and_then(|d| d.bitrate).map(|b| format!(" · {b} kbps")).unwrap_or_default();
+                        let kbps = detail.and_then(|d| d.bitrate).map(|b| format!(" · {b} kbps")).unwrap_or_default();
                         format!("{codec} on the server{kbps}")
                     }
                     Some((rate, bits)) => {
-                        let kbps = detail.as_ref().and_then(|d| d.bitrate).map(|b| format!(" · {b} kbps")).unwrap_or_default();
+                        let kbps = detail.and_then(|d| d.bitrate).map(|b| format!(" · {b} kbps")).unwrap_or_default();
                         format!("{codec} · {bits}-bit / {} kHz{kbps}", khz(rate))
                     }
                     None => codec.clone(),
@@ -627,7 +673,7 @@ impl Crate {
                         .child(div().w(px(96.0)).flex_none().text_color(white(0.66)).child(k))
                         .child(div().flex_1().min_w_0().text_color(white(1.0)).when(mono, |d| d.font_family(MONO).text_size(px(12.0))).child(v))
                 };
-                match detail.as_ref() {
+                match detail {
                     None => div().text_size(px(13.0)).text_color(white(0.6)).child("Loading…"),
                     Some(d) => div()
                         .flex()

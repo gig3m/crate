@@ -137,24 +137,41 @@ impl Crate {
         .detach();
     }
 
+    /// Fresh Plex listings include ratings. For local, Jellyfin and kept
+    /// tracks, Up Next can only get saved ratings from the album stats.
+    pub(crate) fn request_queue_stats(&mut self, cx: &mut Context<Self>) {
+        if let Some(now) = &self.playback.now
+            && let Some(tr) = now.tracks.get(now.idx)
+            && (crate::providers::external(&tr.album_key) || self.offline.kept_parts.contains(&tr.part_key))
+        {
+            self.request_album_detail(tr.album_key.clone(), cx);
+        }
+    }
+
     pub(crate) fn request_album_detail(&mut self, key: String, cx: &mut Context<Self>) {
-        if key.is_empty() || self.album_detail.contains_key(&key) {
+        if key.is_empty() || self.album_detail.contains_key(&key)
+            || (!crate::providers::external(&key) && self.plex.endpoint().is_none())
+        {
             return;
         }
         self.album_detail.insert(key.clone(), None);
         let k = key.clone();
         let rx = crate::plex_call(move |c| async move { c.album_detail(&k).await });
-        cx.spawn(async move |this, cx| match rx.await {
-            Ok(Ok(d)) => {
-                this.update(cx, |this, cx| {
-                    this.album_detail.insert(key, Some(d));
-                    cx.notify();
-                })
-                .ok();
-            }
-            // Leave the None marker: retrying here would refetch on every 250 ms poll.
-            Ok(Err(e)) => eprintln!("[crate] album detail {key}: {e:#}"),
-            Err(_) => {}
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(d)) => { this.album_detail.insert(key, Some(d)); }
+                    failure => {
+                        if let Ok(Err(e)) = failure {
+                            eprintln!("[crate] album detail {key}: {e:#}");
+                        }
+                        // Retry on the next open or track change, never on every poll.
+                        this.album_detail.remove(&key);
+                    }
+                }
+                cx.notify();
+            }).ok();
         })
         .detach();
     }

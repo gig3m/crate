@@ -244,6 +244,7 @@ struct Crate {
     artist_scroll: UniformListScrollHandle,
     /// Album rating key -> details (None while loading).
     album_detail: HashMap<String, Option<plex::AlbumDetail>>,
+    player_colors: HashMap<String, now_playing::PlayerColors>,
     focus: gpui::FocusHandle,
     /// Closes out the playing track's report when the app quits.
     _on_quit: Option<gpui::Subscription>,
@@ -476,6 +477,7 @@ impl Crate {
             artist_generation: 0,
             artist_scroll: UniformListScrollHandle::new(),
             album_detail: HashMap::new(),
+            player_colors: HashMap::new(),
             page_scroll: gpui::ScrollHandle::new(),
             page_list_scroll: UniformListScrollHandle::new(),
             results: search::Search::new(search_tx),

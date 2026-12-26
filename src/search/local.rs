@@ -47,18 +47,9 @@ impl Index {
             if artists_only && !artist {
                 break;
             }
-            // One top hit plus up to twelve rows per scope. Bound memory
-            // even for a single character matching most of the catalog.
-            let mut buckets: [Vec<usize>; 4] = Default::default();
-            for entry in entries {
-                if let Some(rank) = rank(&entry.name, &query) {
-                    let bucket = &mut buckets[rank];
-                    if bucket.len() < 13 {
-                        bucket.push(entry.album);
-                    }
-                }
-            }
-            for ix in buckets.into_iter().flatten().take(13) {
+            // One top hit plus up to twelve rows per scope.
+            let candidates = entries.iter().map(|e| (e.name.as_str(), e.album));
+            for ix in best_matches(candidates, &query, 13) {
                 let a = &albums[ix];
                 hits.push(if artist {
                     SearchHit {
@@ -85,20 +76,46 @@ impl Index {
     }
 }
 
+/// Stable within each rank. Once a rank has filled the result window,
+/// later ties and worse matches cannot displace anything in it.
+pub(crate) fn best_matches<'a, T>(
+    candidates: impl Iterator<Item = (&'a str, T)>,
+    query: &str,
+    limit: usize,
+) -> impl Iterator<Item = T> {
+    let mut buckets: [Vec<T>; 4] = Default::default();
+    if limit > 0 && !query.trim().is_empty() {
+        let mut max_rank = if query.chars().nth(3).is_some() { 3 } else { 2 };
+        for (name, value) in candidates {
+            let Some(rank) = rank_up_to(name, query, max_rank) else { continue };
+            buckets[rank].push(value);
+            if buckets[rank].len() == limit {
+                if rank == 0 { break; }
+                max_rank = rank - 1;
+            }
+        }
+    }
+    buckets.into_iter().flatten().take(limit)
+}
+
 // Exact titles, prefixes, substrings, then a single typo in a name or word.
 // Short queries use literal matching to avoid swamping real results.
 pub(crate) fn rank(name: &str, query: &str) -> Option<usize> {
+    if query.trim().is_empty() { return None; }
+    rank_up_to(name, query, if query.chars().nth(3).is_some() { 3 } else { 2 })
+}
+
+fn rank_up_to(name: &str, query: &str, max_rank: usize) -> Option<usize> {
     // Match the library’s article-insensitive ordering without losing
     // literal searches for "the" itself.
-    if query.trim().is_empty() { return None; }
     let bare = name.strip_prefix("the ").unwrap_or(name);
     if name == query || bare == query {
         Some(0)
-    } else if name.starts_with(query) || bare.starts_with(query) {
+    } else if max_rank >= 1 && (name.starts_with(query) || bare.starts_with(query)) {
         Some(1)
-    } else if name.contains(query) {
+    } else if max_rank >= 2 && name.contains(query) {
         Some(2)
-    } else if query.chars().nth(3).is_some()
+    } else if max_rank >= 3
         && (one_edit(name, query) || word_match(name, query))
     {
         Some(3)
@@ -183,6 +200,20 @@ mod tests {
         assert_eq!(rank("the beatles", "batels"), None);
         assert_eq!(rank("dog", "dig"), None);
         assert_eq!(rank("αβγδ", "αγβδ"), Some(3));
+    }
+
+    #[test]
+    fn bounded_matches_agree_with_a_stable_sort_even_when_best_hits_arrive_last() {
+        let names = ["unrelated", "raod", "the rode", "a road", "on road", "roadway", "the roads",
+            "the road", "road", "road", "road trip", "the road", "árbol", "αβγδ"];
+        for q in ["road", "ro", "the", "road trip", "αγβδ", "árbol", " ", "missing"] {
+            let mut all: Vec<_> = names.iter().enumerate().filter_map(|(i, name)| Some((rank(name, q)?, i))).collect();
+            all.sort_by_key(|&(rank, _)| rank);
+            for limit in 0..=names.len() {
+                let hits = best_matches(names.iter().enumerate().map(|(i, &name)| (name, i)), q, limit);
+                assert!(hits.eq(all.iter().take(limit).map(|&(_, i)| i)), "{q:?}, limit {limit}");
+            }
+        }
     }
 
     #[test]

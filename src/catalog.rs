@@ -169,6 +169,7 @@ impl Crate {
             }
         }
         self.album_detail.retain(|key, _| !crate::providers::local_key(key));
+        self.request_queue_stats(cx);
         if matches!(&self.view, View::Artist { key, .. } if crate::providers::local_key(key)) {
             self.artist_generation += 1;
         }

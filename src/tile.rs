@@ -10,11 +10,11 @@ fn white(a: f32) -> Hsla {
 }
 
 impl Crate {
-    pub(crate) fn tile_view(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn tile_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let blur = self.playing_colors(cx);
         let Some(n) = self.playback.now.as_ref() else { return div().into_any_element() };
         let tr = &n.tracks[n.idx];
-        let detail = self.track_detail.get(&tr.rating_key).cloned().flatten();
-        let blur = self.album_detail.get(&tr.album_key).cloned().flatten().and_then(|d| d.blur);
+        let detail = self.track_detail.get(&tr.rating_key).and_then(Option::as_ref);
         let top = blur.map(|b| mix(mix(b[0], b[1], 0.5), t.base, 0.4)).unwrap_or(mix(t.base, t.discovery, 0.25));
         let paused = n.paused || n.finished;
         let side = (self.ui.content_w + 2.0 * crate::PAD_X - 80.0).clamp(160.0, 420.0);
@@ -22,15 +22,15 @@ impl Crate {
         let cover = self.cover_image(&tr.thumb, "", side, 10.0).into_any_element();
         let len = tr.duration_ms;
         let frac = if len > 0 { (n.elapsed_ms as f32 / len as f32).min(1.0) } else { 0.0 };
-        let levels = detail.as_ref().map(|d| d.levels.clone()).filter(|l| !l.is_empty());
-        let bars = self.track_viz("tile-bar", 28.0, frac, len, levels.as_ref(), cx);
+        let levels = detail.map(|d| &d.levels).filter(|l| !l.is_empty());
+        let bars = self.track_viz("tile-bar", 28.0, frac, len, levels, cx);
         // While dragging to seek, the times show where the drop would land.
         let shown_ms = self.viz.borrow().drag.map(|f| (f as f64 * len as f64) as u64).unwrap_or(n.elapsed_ms);
         let format = n.formats.get(&n.idx).map(|&(rate, bits)| {
             if let Some(k) = n.transcoded.get(&n.idx) {
                 return format!("Opus {k}k · transcoded");
             }
-            let codec = detail.as_ref().map(|d| d.codec.clone()).unwrap_or_default();
+            let codec = detail.map(|d| d.codec.clone()).unwrap_or_default();
             let khz = if rate % 1000 == 0 { format!("{}", rate / 1000) } else { format!("{:.1}", rate as f32 / 1000.0) };
             if bits == 0 { format!("{codec} {khz}") } else { format!("{codec} {bits}/{khz}") }.trim().to_string()
         });

@@ -173,17 +173,18 @@ impl Index {
         choices.next().is_none().then_some(first)
     }
     fn build(mut entries: Vec<Entry>) -> Self {
-        let mut data = Self::default();
+        let mut data = Self {
+            entries: HashMap::with_capacity(entries.len()),
+            search: Vec::with_capacity(entries.len()),
+            ..Self::default()
+        };
         entries.sort_by(|a, b| {
             let k = |t: &Track| (t.disc, t.track_no);
             a.track.album_key.cmp(&b.track.album_key).then(k(&a.track).cmp(&k(&b.track))).then(a.track.title.cmp(&b.track.title))
         });
-        let mut seen = HashSet::new();
         for e in entries {
             let t = &e.track;
-            if !seen.insert(t.rating_key.clone()) {
-                continue;
-            }
+            let std::collections::hash_map::Entry::Vacant(slot) = data.entries.entry(t.rating_key.clone()) else { continue };
             let tracks = data.by_album.entry(t.album_key.clone()).or_default();
             if tracks.is_empty() {
                 data.albums.push(Album {
@@ -205,7 +206,7 @@ impl Index {
                 data.lossless.entry(Self::fingerprint(t)).or_default().push(t.rating_key.clone());
             }
             data.search.push((crate::search::local::fold(&t.title), t.rating_key.clone()));
-            data.entries.insert(t.rating_key.clone(), e);
+            slot.insert(e);
         }
         // Only collapse a complete one-to-one recording match. Keep the
         // alternate album accessible through its source, playlist or pin.
@@ -223,6 +224,11 @@ impl Index {
             {
                 data.duplicates.insert(a.rating_key.clone());
             }
+        }
+        // Duplicate visibility is fixed for the lifetime of this snapshot.
+        // Avoid a random track lookup per candidate on every keystroke.
+        if !data.duplicates.is_empty() {
+            data.search.retain(|(_, id)| !data.duplicates.contains(&data.entries[id].track.album_key));
         }
         data.albums.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(a.artist.cmp(&b.artist)).then(a.title.cmp(&b.title)));
         data

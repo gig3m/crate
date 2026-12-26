@@ -686,11 +686,15 @@ impl Crate {
                 art_url: art.exists().then(|| format!("file://{}", art.display())),
             });
         }
-        let rk = now.tracks[now.idx].rating_key.clone();
-        let album_key = now.tracks[now.idx].album_key.clone();
+        let tr = &now.tracks[now.idx];
+        let rk = tr.rating_key.clone();
         // A detail fetch that failed gets one retry each time the track is
         // announced (it starts), not on every poll.
         if announced {
+            if matches!(self.player_colors.get(&tr.album_key), Some(crate::now_playing::PlayerColors::Failed)) {
+                self.player_colors.remove(&tr.album_key);
+            }
+            self.request_queue_stats(cx);
             self.request_queue_art();
             self.detail_failed.remove(&rk);
             self.save_resume();
@@ -714,8 +718,6 @@ impl Crate {
             }
         }
         self.request_track_detail(rk, cx);
-        // Now Playing's ambient field comes from the album's UltraBlur colors.
-        self.request_album_detail(album_key, cx);
         self.guest_dj_tick(cx);
         let Some(now) = self.playback.now.as_mut() else { return false };
         // Radio: fetch the next window when two tracks from the end.

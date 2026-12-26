@@ -345,6 +345,10 @@ async fn merged_catalog_preserves_distinct_editions_and_isolates_source_filters(
     assert_eq!(c.album_keys_where("", "sort=titleSort").await?.len(), 3);
     assert_eq!(c.album_keys_where("", "source=plex&sort=titleSort").await?, vec!["1"]);
     assert_eq!(c.album_keys_where("", &format!("source={id}&sort=titleSort")).await?, vec![local.track.album_key]);
+    let hits = c.search(&local.track.title, "").await?;
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|h| h.rating_key == local.track.rating_key));
+    assert!(hits.iter().any(|h| h.rating_key == edition.track.rating_key));
     let mixed = [local.track.rating_key, remote.track.rating_key];
     let (key, count) = c.create_playlist("Across sources", &mixed).await?;
     assert_eq!(count, 2);
@@ -435,6 +439,34 @@ async fn rejected_session_stops_automatic_requests() -> Result<()> {
     assert!(s.header().is_err());
     assert!(s.verify().await.unwrap_err().to_string().contains("Sign in"));
     assert_eq!(server.join().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_tracks_preserve_pick_order_and_failed_slots_across_sources() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    wav(&dir.path().join("local.wav"));
+    let folder = Config::folder(dir.path().to_str().unwrap())?;
+    let id = folder.id();
+    let lib = Library::new(Config { sources: vec![folder] }, true, Connection::open_in_memory()?)?;
+    let entries = local::scan(dir.path(), &id, &Index::default(), None)?.0;
+    let local = entries[0].track.clone();
+    *lib.data.write().unwrap() = Arc::new(Index::build(entries));
+    let (url, server) = fixture(vec![json!({"MediaContainer":{"Metadata":[
+        {"ratingKey":"11","title":"First","Media":[{"Part":[{"key":"/1"}]}]},
+        {"ratingKey":"12","title":"Second","Media":[{"Part":[{"key":"/2"}]}]}
+    ]}})]);
+    let mut c = Client::new(url, "fixture".into());
+    c.sources = Some(lib);
+
+    // Both local lookups resolve before the first HTTP response.
+    let mut rows = c.selected_tracks(vec!["1".into(), "src-missing".into(), local.album_key]).await.into_iter();
+    let first = rows.next().unwrap()?;
+    assert_eq!(first.iter().map(|t| t.rating_key.as_str()).collect::<Vec<_>>(), ["11", "12"]);
+    assert!(rows.next().unwrap().is_err());
+    assert_eq!(rows.next().unwrap()?[0].rating_key, local.rating_key);
+    assert!(rows.next().is_none());
+    assert!(server.join().unwrap()[0].starts_with("GET /base/library/metadata/1/children "));
     Ok(())
 }
 

@@ -166,6 +166,11 @@ fn complete_listing(bytes: &[u8]) -> anyhow::Result<Vec<Meta>> {
     Ok(albums)
 }
 
+fn blur_colors(metadata: &serde_json::Value) -> Option<[u32; 4]> {
+    let hex = |k: &str| u32::from_str_radix(metadata["UltraBlurColors"][k].as_str()?, 16).ok();
+    Some([hex("topLeft")?, hex("topRight")?, hex("bottomRight")?, hex("bottomLeft")?])
+}
+
 impl Client {
     async fn album_listing(&self, section: &str, filter: &str) -> anyhow::Result<Vec<Meta>> {
         // The whole library in one response: several MB, so a slow remote link gets five minutes.
@@ -187,6 +192,18 @@ impl Client {
         if external(album_key) { return self.library()?.tracks(album_key); }
         let env: Envelope = self.get(&format!("/library/metadata/{album_key}/children")).await?.json().await.context("decoding tracks")?;
         Ok(env.mc.metadata.into_iter().filter_map(Meta::into_track).collect())
+    }
+
+    /// Read a selection without serializing every network round trip. The
+    /// stream yields one result per input key, in pick order, including failures.
+    pub(crate) async fn selected_tracks(&self, keys: Vec<String>) -> Vec<anyhow::Result<Vec<Track>>> {
+        use futures_util::{StreamExt, stream};
+
+        stream::iter(keys)
+            .map(|key| async move { self.tracks(&key).await })
+            .buffered(8)
+            .collect()
+            .await
     }
 
     pub async fn plex_search(&self, query: &str, section: &str) -> anyhow::Result<Vec<SearchHit>> {
@@ -296,7 +313,7 @@ impl Client {
             for m in v["MediaContainer"]["Metadata"].as_array().into_iter().flatten() {
                 let Some(key) = m["ratingKey"].as_str() else { continue };
                 answered.insert(key.to_string());
-                let streams = m["Media"][0]["Part"][0]["Stream"].as_array().cloned().unwrap_or_default();
+                let streams = m["Media"][0]["Part"][0]["Stream"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let g = streams.iter().find(|s| s["streamType"].as_i64() == Some(2)).map(|a| Gain {
                     // Plex's per-track `gain` repeats the album's; derive the track's from its loudness.
                     track_db: num(&a["loudness"]).map(|l| -18.0 - l),
@@ -324,7 +341,7 @@ impl Client {
             .context("tracks")?;
         let first = env["MediaContainer"]["Metadata"][0]["ratingKey"].as_str().context("no tracks")?.to_string();
         let v: serde_json::Value = self.get(&format!("/library/metadata/{first}")).await?.json().await.context("track")?;
-        let streams = v["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"].as_array().cloned().unwrap_or_default();
+        let streams = v["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"].as_array().map(Vec::as_slice).unwrap_or_default();
         let st = streams.iter().find(|s| s["streamType"].as_i64() == Some(2)).context("no audio stream")?;
         Ok(short_format(st["codec"].as_str().unwrap_or_default(), st["bitDepth"].as_u64(), st["samplingRate"].as_u64()))
     }
@@ -521,6 +538,12 @@ impl Client {
         }
     }
 
+    /// The player only needs the album header, not its tracks or audio format.
+    pub(crate) async fn album_colors(&self, key: &str) -> anyhow::Result<Option<[u32; 4]>> {
+        let meta: serde_json::Value = self.get(&format!("/library/metadata/{key}")).await?.json().await?;
+        Ok(blur_colors(&meta["MediaContainer"]["Metadata"][0]))
+    }
+
     pub async fn album_detail(&self, key: &str) -> anyhow::Result<AlbumDetail> {
         if external(key) { return self.library()?.album_detail(key); }
         let (mp, kp) = (format!("/library/metadata/{key}"), format!("/library/metadata/{key}/children"));
@@ -531,9 +554,8 @@ impl Client {
         let tags = |k: &str| -> Vec<String> {
             m[k].as_array().map(|a| a.iter().filter_map(|t| t["tag"].as_str().map(String::from)).collect()).unwrap_or_default()
         };
-        let hex = |k: &str| u32::from_str_radix(m["UltraBlurColors"][k].as_str()?, 16).ok();
-        let blur = (|| Some([hex("topLeft")?, hex("topRight")?, hex("bottomRight")?, hex("bottomLeft")?]))();
-        let tracks = kids["MediaContainer"]["Metadata"].as_array().cloned().unwrap_or_default();
+        let blur = blur_colors(m);
+        let tracks = kids["MediaContainer"]["Metadata"].as_array().map(Vec::as_slice).unwrap_or_default();
         let stats = tracks
             .iter()
             .filter_map(|t| {
@@ -559,7 +581,7 @@ impl Client {
         // Format and loudness from the first track's audio stream.
         if let Some(first) = tracks.first().and_then(|t| t["ratingKey"].as_str()) {
             let v: serde_json::Value = self.get(&format!("/library/metadata/{first}")).await?.json().await.context("track")?;
-            let streams = v["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"].as_array().cloned().unwrap_or_default();
+            let streams = v["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"].as_array().map(Vec::as_slice).unwrap_or_default();
             if let Some(st) = streams.iter().find(|s| s["streamType"].as_i64() == Some(2)) {
                 let codec = st["codec"].as_str().unwrap_or_default().to_uppercase();
                 let rate = st["samplingRate"].as_u64().unwrap_or(0);
@@ -582,7 +604,7 @@ impl Client {
         let m = &v["MediaContainer"]["Metadata"][0];
         let media = &m["Media"][0];
         let part = &media["Part"][0];
-        let streams = part["Stream"].as_array().cloned().unwrap_or_default();
+        let streams = part["Stream"].as_array().map(Vec::as_slice).unwrap_or_default();
         let audio = streams.iter().find(|s| s["streamType"].as_i64() == Some(2));
         let num = |s: &serde_json::Value, k: &str| s[k].as_str().and_then(|x| x.parse::<f32>().ok()).or(s[k].as_f64().map(|f| f as f32));
         let mut d = TrackDetail {
@@ -647,7 +669,6 @@ impl Client {
         let tags = |k: &str| -> Vec<String> {
             m[k].as_array().map(|a| a.iter().filter_map(|t| t["tag"].as_str().map(String::from)).collect()).unwrap_or_default()
         };
-        let hex = |k: &str| u32::from_str_radix(m["UltraBlurColors"][k].as_str()?, 16).ok();
         let top: Envelope = self
             .get(&format!(
                 "/library/sections/{section}/all?type=10&artist.id={key}&sort=viewCount:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=10"
@@ -673,7 +694,7 @@ impl Client {
             popular,
             genres: tags("Genre"),
             similar: tags("Similar"),
-            blur: (|| Some([hex("topLeft")?, hex("topRight")?, hex("bottomRight")?, hex("bottomLeft")?]))(),
+            blur: blur_colors(m),
             plays: m["viewCount"].as_u64().unwrap_or(0),
         })
     }
@@ -860,6 +881,17 @@ mod format_tests {
 #[cfg(test)]
 mod listing_tests {
     use super::*;
+
+    #[test]
+    fn ambient_colors_require_four_valid_corners_in_display_order() {
+        let mut header = serde_json::json!({"UltraBlurColors": {
+            "topLeft":"000001", "topRight":"000002", "bottomLeft":"000003", "bottomRight":"00Ff00"
+        }});
+        assert_eq!(blur_colors(&header), Some([1, 2, 0xff00, 3]));
+        header["UltraBlurColors"]["topRight"] = "invalid".into();
+        assert_eq!(blur_colors(&header), None);
+        assert_eq!(blur_colors(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn incomplete_catalog_is_not_a_new_library() {

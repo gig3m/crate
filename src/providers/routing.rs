@@ -27,17 +27,9 @@ impl Client {
         let Some(lib) = self.sources.as_ref() else { return self.plex_search(query, section).await };
         let index = lib.index();
         let q = crate::search::local::fold(query);
-        let mut hits = index
-            .search
-            .iter()
-            .filter(|(_, id)| !index.duplicates.contains(&index.entries[id].track.album_key))
-            .filter_map(|(name, id)| Some((crate::search::local::rank(name, &q)?, id)))
-            .collect::<Vec<_>>();
-        hits.sort_by_key(|(rank, _)| *rank);
-        let mut results = hits
-            .into_iter()
-            .take(24)
-            .map(|(_, id)| {
+        let candidates = index.search.iter().map(|(name, id)| (name.as_str(), id));
+        let mut results = crate::search::local::best_matches(candidates, &q, 24)
+            .map(|id| {
                 let t = &index.entries[id].track;
                 SearchHit {
                     kind: "track".into(),

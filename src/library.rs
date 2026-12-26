@@ -629,16 +629,16 @@ impl Crate {
         }
         self.playback.play_intent += 1;
         let intent = self.playback.play_intent;
-        let keys: Vec<String> = albums.iter().map(|a| a.rating_key.clone()).collect();
         let name = if albums.len() == 1 { albums[0].title.clone() } else { format!("{} albums", albums.len()) };
+        let keys = albums.into_iter().map(|a| a.rating_key).collect();
         self.status = format!("Loading {name}…").into();
         cx.notify();
         // One album failing (deleted, timed out) skips that album, not the lot.
         let rx = crate::plex_call(move |c| async move {
             let mut all = Vec::new();
             let mut failed = 0;
-            for k in keys {
-                match c.tracks(&k).await {
+            for result in c.selected_tracks(keys).await {
+                match result {
                     Ok(t) => all.extend(t),
                     Err(_) => failed += 1,
                 }
@@ -688,31 +688,23 @@ impl Crate {
         let n = albums.len();
         self.status = format!("Keeping {n} album{} offline…", if n == 1 { "" } else { "s" }).into();
         cx.notify();
-        let keys: Vec<String> = albums.iter().map(|a| a.rating_key.clone()).collect();
-        let rx = crate::plex_call(move |c| async move {
-            let mut out = Vec::new();
-            for k in keys {
-                if let Ok(t) = c.tracks(&k).await {
-                    out.push((k, t));
-                }
-            }
-            Ok(out)
-        });
+        let keys = albums.iter().map(|a| a.rating_key.clone()).collect();
+        let rx = crate::plex_call(move |c| async move { Ok(c.selected_tracks(keys).await) });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             this.update(cx, |this, cx| {
-                let found = match res {
-                    Ok(Ok(f)) => f,
-                    _ => Vec::new(),
-                };
-                let failed = n - found.len();
-                for (k, tracks) in found {
-                    if let Some(a) = albums.iter().find(|a| a.rating_key == k).cloned() {
-                        this.keep_offline(a, tracks, cx);
-                    }
-                }
-                this.status = if failed > 0 {
-                    format!("Couldn't load {failed} of {n} album(s) to keep offline").into()
+                let rows = res.ok().and_then(Result::ok).unwrap_or_default();
+                let failed = n - rows.iter().filter(|r| r.is_ok()).count();
+                let loaded = albums.into_iter().zip(rows).filter_map(|(album, row)| Some((album, row.ok()?)));
+                let Some(added) = this.keep_albums_offline(loaded, cx) else { return };
+                this.status = if failed == n {
+                    if n == 1 { "Couldn't load the album to keep offline".into() } else { format!("Couldn't load any of the {n} albums to keep offline").into() }
+                } else if failed > 0 {
+                    format!("Queued {added} of {n} albums · {failed} failed to load").into()
+                } else if added == 0 {
+                    "No new files to keep offline".into()
+                } else if added < n {
+                    format!("Queued {added} of {n} albums for offline use").into()
                 } else {
                     format!("Keeping {n} album{} offline: see Offline", if n == 1 { "" } else { "s" }).into()
                 };

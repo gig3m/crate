@@ -1208,6 +1208,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "env_logger",
+ "futures-util",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-linux",

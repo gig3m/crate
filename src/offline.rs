@@ -189,6 +189,35 @@ impl Offline {
         o
     }
 
+    /// Stage a selection before rebuilding and saving the index once.
+    /// Another request may have kept an album while its tracks were loading.
+    fn enqueue_albums(&mut self, input: impl IntoIterator<Item = (Album, Vec<Track>)>) -> usize {
+        let existing: std::collections::HashSet<_> = self.index.albums.iter().map(|a| a.key.as_str()).collect();
+        let mut added = Vec::new();
+        for (album, tracks) in input {
+            if existing.contains(album.rating_key.as_str()) {
+                continue;
+            }
+            let tracks: Vec<_> = tracks.iter().filter(|t| file_for(&t.part_key).is_some()).map(KeptTrack::from_track).collect();
+            if tracks.is_empty() || !self.queue.insert(album.rating_key.clone()) {
+                continue;
+            }
+            added.push(KeptAlbum {
+                key: album.rating_key,
+                title: album.title,
+                artist: album.artist,
+                thumb: album.thumb,
+                tracks,
+                complete: false,
+                bytes: 0,
+                failed: None,
+            });
+        }
+        let count = added.len();
+        self.index.albums.extend(added);
+        count
+    }
+
     pub(crate) fn can_scan(&self) -> bool {
         self.job.is_none() && self.has_checkable
     }
@@ -400,12 +429,14 @@ pub fn fmt_bytes(b: u64) -> String {
 }
 
 impl Crate {
-    fn save_offline(&mut self) {
+    fn save_offline(&mut self) -> bool {
         self.offline.revision += 1;
         self.offline.reindex();
         if let Err(e) = save(&self.offline.index) {
             self.status = format!("Couldn't save the offline list: {e}").into();
+            return false;
         }
+        true
     }
 
     /// A restored file can clear a failure. Downloads require Retry, including
@@ -492,30 +523,24 @@ impl Crate {
         if self.offline.index.get(&album.rating_key).is_some() {
             return;
         }
-        let kept = KeptAlbum {
-            key: album.rating_key.clone(),
-            title: album.title.clone(),
-            artist: album.artist.clone(),
-            thumb: album.thumb.clone(),
-            tracks: tracks
-                .iter()
-                .filter(|t| file_for(&t.part_key).is_some())
-                .map(KeptTrack::from_track)
-                .collect(),
-            complete: false,
-            bytes: 0,
-            failed: None,
-        };
-        if kept.tracks.is_empty() {
-            self.status = format!("{} has no files Crate can keep offline", album.title).into();
+        let title = album.title.clone();
+        if self.keep_albums_offline([(album, tracks)], cx) == Some(0) {
+            self.status = format!("{title} has no files Crate can keep offline").into();
             cx.notify();
-            return;
         }
-        self.offline.index.albums.push(kept);
-        self.save_offline();
-        self.offline.queue.insert(album.rating_key);
+    }
+
+    /// A save error already set the status. Keep it visible instead of
+    /// replacing it with the selection's success message.
+    pub(crate) fn keep_albums_offline(&mut self, input: impl IntoIterator<Item = (Album, Vec<Track>)>, cx: &mut Context<Self>) -> Option<usize> {
+        let added = self.offline.enqueue_albums(input);
+        if added == 0 {
+            return Some(0);
+        }
+        let saved = self.save_offline();
         self.pump_offline(cx);
         cx.notify();
+        saved.then_some(added)
     }
 
     /// A kept album's tracks that are on disk, for playing without the
@@ -775,6 +800,31 @@ mod tests {
     fn kept() -> Index {
         serde_json::from_str(r#"{"albums":[{"key":"a","title":"Album","artist":"Artist","thumb":"","complete":true,
             "bytes":9,"tracks":[{"rating_key":"r","part_key":"/library/parts/1/a.flac","title":"Song"}]}]}"#).unwrap()
+    }
+
+    #[test]
+    fn selection_queues_each_new_downloadable_album_once_in_pick_order() {
+        let mut state = Offline::from_index(kept());
+        let row = |key: &str, part: &str| {
+            let album = Album {
+                rating_key: key.into(), title: key.into(), artist: "Band".into(), artist_key: "1".into(),
+                year: String::new(), thumb: String::new(), added_at: 0,
+            };
+            (album, vec![Track { part_key: part.into(), ..Default::default() }])
+        };
+        let n = state.enqueue_albums([
+            row("a", "/library/parts/1/a.flac"),
+            row("c", "/library/parts/2/c.flac"),
+            row("bad", ""),
+            row("b", "/library/parts/3/b.flac"),
+            row("c", "/library/parts/2/c.flac"),
+        ]);
+        assert_eq!(n, 2);
+        state.reindex();
+        assert_eq!(state.queue.iter().map(String::as_str).collect::<Vec<_>>(), ["c", "b"]);
+        assert_eq!(state.index.albums.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a", "c", "b"]);
+        assert_eq!(state.kept_parts.len(), 3);
+        assert!(state.index.albums[0].complete);
     }
 
     #[test]

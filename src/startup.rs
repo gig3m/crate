@@ -286,6 +286,12 @@ fn retry_connection(cx: &mut Context<Crate>) {
                 let _ = REMOTE.set(remote);
                 this.plex.connect(acct.url, acct.token);
                 this.server_down_until = None;
+                this.request_queue_stats(cx);
+                if let View::Album { ix, .. } = this.view
+                    && let Some(album) = this.album(ix)
+                {
+                    this.request_album_detail(album.rating_key.clone(), cx);
+                }
                 this.sync_upcoming();
                 this.pump_offline(cx);
                 this.reload_library();
