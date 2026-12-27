@@ -76,8 +76,9 @@ fn decode(fail_output: bool, offset: u64, change_preferred: impl FnOnce(&std::pa
     pw::init();
     let dir = tempfile::tempdir().unwrap();
     let first = wav(dir.path(), 8192);
-    let mut next = wav(dir.path(), -8192);
-    next.fallback = Some(Box::new(wav(dir.path(), 4096).src));
+    let mut next = wav(dir.path(), 4096);
+    let Source::File(path) = wav(dir.path(), -8192).src else { unreachable!() };
+    next.local.push(LocalCopy::Preferred(path));
     let queue = Arc::new(Mutex::new(Queue { items: [first].into(), ..Default::default() }));
     let stats = Arc::new(Stats::default());
     let (ev, events) = mpsc::channel();
@@ -151,6 +152,44 @@ fn queue_edits_preserve_gapless_boundary() {
     assert_eq!(pcm.len(), 19200);
     assert!(pcm[..9600].iter().all(|&s| s == 0.25));
     assert!(pcm[9600..].iter().all(|&s| s == -0.25));
+}
+
+#[test]
+fn queued_local_copies_are_rechecked_in_priority_order_before_streaming() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let preferred = dir.path().join("preferred.flac");
+    let kept = dir.path().join("kept.flac");
+    let cache = dir.path().join("original.flac");
+    std::fs::write(&preferred, b"preferred").unwrap();
+    std::fs::write(&kept, b"download").unwrap();
+    std::fs::write(&cache, b"original").unwrap();
+    let mut item = Item::from(Source::Http {
+        url: "offline://fixture".into(), token: String::new(), jellyfin: None, cache,
+        prepare: None, len_ms: None, start_ms: 0,
+    });
+    item.local.push(LocalCopy::Preferred(preferred.clone()));
+    let revoked = Arc::new(AtomicBool::new(false));
+    item.local.push(LocalCopy::Kept { path: kept.clone(), bytes: 8, revoked: revoked.clone() });
+    let mut queue = Queue { items: [item].into(), ..Default::default() };
+    let (_, item) = queue.claim().unwrap();
+    assert!(queue.opening_file);
+    let read = || {
+        let (source, mut data) = item.open(Arc::default()).unwrap();
+        let mut text = String::new();
+        data.read_to_string(&mut text).unwrap();
+        (source.label(), text)
+    };
+    assert_eq!(read(), ("preferred.flac".into(), "preferred".into()));
+    std::fs::remove_file(preferred).unwrap();
+    assert_eq!(read(), ("kept.flac".into(), "download".into()));
+    revoked.store(true, Ordering::Release);
+    assert_eq!(read(), ("plex:original.flac".into(), "original".into()));
+    revoked.store(false, Ordering::Release);
+    std::fs::write(&kept, b"short").unwrap();
+    assert_eq!(read(), ("plex:original.flac".into(), "original".into()));
+    std::fs::remove_file(kept).unwrap();
+    assert_eq!(read(), ("plex:original.flac".into(), "original".into()));
 }
 
 #[test]

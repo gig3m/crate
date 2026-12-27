@@ -15,6 +15,7 @@ pub mod source;
 
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -35,13 +36,20 @@ use symphonia::core::{
 
 pub use source::Source;
 
+#[derive(Clone, Debug)]
+pub enum LocalCopy {
+    Preferred(PathBuf),
+    Kept { path: PathBuf, bytes: u64, revoked: Arc<AtomicBool> },
+}
+
 /// A queued track: where to read it, and the linear gain the decoder applies
 /// to its samples (loudness leveling). 1.0 leaves the samples untouched.
 #[derive(Clone, Debug)]
 pub struct Item {
     pub src: Source,
-    /// Original source if a preferred local copy disappears before open.
-    pub fallback: Option<Box<Source>>,
+    /// In priority order, ahead of the original source. An offline copy
+    /// must still have the size we verified when preparing the queue.
+    pub local: Vec<LocalCopy>,
     pub gain: f32,
     /// Crossfade from the previous track into this one, in ms (0 = gapless).
     /// Only applied when both run at the same sample rate.
@@ -50,7 +58,35 @@ pub struct Item {
 
 impl From<Source> for Item {
     fn from(src: Source) -> Self {
-        Item { src, fallback: None, gain: 1.0, fade_ms: 0 }
+        Item { src, local: Vec::new(), gain: 1.0, fade_ms: 0 }
+    }
+}
+
+impl Item {
+    fn may_open_file(&self) -> bool {
+        !self.local.is_empty() || matches!(self.src, Source::File(_))
+    }
+
+    fn open(&self, stop: Arc<AtomicBool>) -> anyhow::Result<(Source, Box<dyn symphonia::core::io::MediaSource>)> {
+        // Queue edits can reuse an item long after it was prepared. Check
+        // local candidates on the decoder thread, outside the queue lock.
+        for copy in &self.local {
+            anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
+            let path = match copy {
+                LocalCopy::Preferred(path) | LocalCopy::Kept { path, .. } => path,
+            };
+            if path.is_file() && let Ok(file) = std::fs::File::open(path)
+                && let Ok(meta) = file.metadata() && meta.is_file() && meta.len() > 0
+            {
+                if let LocalCopy::Kept { bytes, revoked, .. } = copy
+                    && (*bytes != meta.len() || revoked.load(Ordering::Acquire))
+                {
+                    continue;
+                }
+                return Ok((Source::File(path.clone()), Box::new(file)));
+            }
+        }
+        Ok((self.src.clone(), self.src.open(stop)?))
     }
 }
 
@@ -292,7 +328,7 @@ struct Queue {
 impl Queue {
     fn claim(&mut self) -> Option<(usize, Item)> {
         let item = self.items.pop_front();
-        self.opening_file = matches!(item, Some(Item { src: Source::File(_), .. }));
+        self.opening_file = item.as_ref().is_some_and(Item::may_open_file);
         let index = self.started;
         self.started += usize::from(item.is_some());
         item.map(|item| (index, item))
@@ -579,8 +615,64 @@ fn decoder_thread(
                 }
             }
         };
-        let Item { mut src, mut fallback, gain, .. } = item;
-        let claimed_file = matches!(src, Source::File(_));
+        let gain = item.gain;
+        let claimed_file = item.may_open_file();
+        // A gain that isn't a sane finite factor is ignored rather than trusted.
+        let gain = if gain.is_finite() && gain > 0.0 && gain <= 4.0 { gain } else { 1.0 };
+        let open = || -> anyhow::Result<_> {
+            let (src, raw) = item.open(stats.stop.clone())?;
+            // MP4: watch for the edit list (gapless AAC; see mp4gap).
+            let is_mp4 = src.ext().is_some_and(|e| matches!(e.as_str(), "m4a" | "mp4" | "m4b"));
+            let (media, edits): (Box<dyn symphonia::core::io::MediaSource>, _) = if is_mp4 {
+                let (s, found) = mp4gap::Sniff::new(raw);
+                (Box::new(s), Some(found))
+            } else {
+                (raw, None)
+            };
+            let mss = MediaSourceStream::new(media, Default::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = src.ext() {
+                hint.with_extension(&ext);
+            }
+            let fmt = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())?;
+            let track = fmt.default_track(TrackType::Audio).ok_or_else(|| anyhow::anyhow!("no audio track"))?.clone();
+            Ok((src, fmt, track, edits))
+        };
+        // The first track failing is the error to report. A later one
+        // failing (a server hiccup, a 503) mustn't cut off what's still
+        // buffered: retry once, then skip it and carry on with the queue.
+        let (src, mut fmt, track, edits) = match open() {
+            Ok(x) => x,
+            Err(e) if index > 0 && !stats.stop.load(Ordering::Acquire) => {
+                std::thread::sleep(Duration::from_millis(500));
+                match open() {
+                    Ok(x) => x,
+                    Err(_) if stats.stop.load(Ordering::Acquire) => return Ok(()),
+                    Err(e2) => {
+                        eprintln!("[engine] skipping {}: {e:#}; retry: {e2:#}", item.src.label());
+                        let _ = ev.send(Event::Skipped { index, error: format!("{e2:#}"), partial: false });
+                        // The held end was kept for a fade into the skipped
+                        // track; the next one's fade was decided against it
+                        // too. Play the end as is, so nothing crossfades.
+                        if !tail.is_empty() {
+                            drained.clear();
+                            drained.extend(tail.drain(..));
+                            let mut out = Out { prod: &mut prod, cap, activated: &mut activated, queued_frames: &mut queued_frames, queued_us: &mut queued_us, queued_rem: &mut queued_rem, stream_frames: &mut stream_frames };
+                            if !out.push(&drained, tail_rate, &cmd_tx, &stats) {
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        // The open handle survives unlink. A failed attempt keeps the
+        // claim through the retry, up to the next claim or engine close.
+        if claimed_file {
+            queue.lock().unwrap().opening_file = false;
+        }
         // A track that fails after it was opened (a decoder it can't make, a
         // network drop mid-stream, too many corrupt frames): skip it and carry
         // on with the queue, unless it's the first track and nothing has played
@@ -623,77 +715,6 @@ fn decoder_thread(
                 }
                 continue $label;
             }};
-        }
-        // A gain that isn't a sane finite factor is ignored rather than trusted.
-        let gain = if gain.is_finite() && gain > 0.0 && gain <= 4.0 { gain } else { 1.0 };
-        let mut open = || -> anyhow::Result<_> {
-            // Recheck the preferred copy after the decoder claims it. A
-            // directory may open successfully and a pipe may block forever.
-            let raw = if let Some(original) = fallback.take() {
-                if matches!(&src, Source::File(path) if path.is_file())
-                    && let Ok(file) = src.open(stats.stop.clone())
-                {
-                    fallback = Some(original);
-                    file
-                } else {
-                    // Probe, seek, cache and report the source actually used.
-                    src = *original;
-                    src.open(stats.stop.clone())?
-                }
-            } else {
-                src.open(stats.stop.clone())?
-            };
-            // MP4: watch for the edit list (gapless AAC; see mp4gap).
-            let is_mp4 = src.ext().is_some_and(|e| matches!(e.as_str(), "m4a" | "mp4" | "m4b"));
-            let (media, edits): (Box<dyn symphonia::core::io::MediaSource>, _) = if is_mp4 {
-                let (s, found) = mp4gap::Sniff::new(raw);
-                (Box::new(s), Some(found))
-            } else {
-                (raw, None)
-            };
-            let mss = MediaSourceStream::new(media, Default::default());
-            let mut hint = Hint::new();
-            if let Some(ext) = src.ext() {
-                hint.with_extension(&ext);
-            }
-            let fmt = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())?;
-            let track = fmt.default_track(TrackType::Audio).ok_or_else(|| anyhow::anyhow!("no audio track"))?.clone();
-            Ok((fmt, track, edits))
-        };
-        // The first track failing is the error to report. A later one
-        // failing (a server hiccup, a 503) mustn't cut off what's still
-        // buffered: retry once, then skip it and carry on with the queue.
-        let (mut fmt, track, edits) = match open() {
-            Ok(x) => x,
-            Err(e) if index > 0 && !stats.stop.load(Ordering::Acquire) => {
-                std::thread::sleep(Duration::from_millis(500));
-                match open() {
-                    Ok(x) => x,
-                    Err(_) if stats.stop.load(Ordering::Acquire) => return Ok(()),
-                    Err(e2) => {
-                        eprintln!("[engine] skipping {}: {e:#}; retry: {e2:#}", src.label());
-                        let _ = ev.send(Event::Skipped { index, error: format!("{e2:#}"), partial: false });
-                        // The held end was kept for a fade into the skipped
-                        // track; the next one's fade was decided against it
-                        // too. Play the end as is, so nothing crossfades.
-                        if !tail.is_empty() {
-                            drained.clear();
-                            drained.extend(tail.drain(..));
-                            let mut out = Out { prod: &mut prod, cap, activated: &mut activated, queued_frames: &mut queued_frames, queued_us: &mut queued_us, queued_rem: &mut queued_rem, stream_frames: &mut stream_frames };
-                            if !out.push(&drained, tail_rate, &cmd_tx, &stats) {
-                                return Ok(());
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-            Err(e) => return Err(e),
-        };
-        // The open handle survives unlink. A failed attempt keeps the
-        // claim through the retry, up to the next claim or engine close.
-        if claimed_file {
-            queue.lock().unwrap().opening_file = false;
         }
         let Some(CodecParameters::Audio(params)) = &track.codec_params else {
             track_failed!('tracks, 0, anyhow::anyhow!("not audio"))
@@ -968,7 +989,7 @@ fn decoder_thread(
             track_frames += (scratch.len() / CHANNELS) as u64;
             if !prefetched && stats.played_us.load(Ordering::Acquire) >= track_start_us + prefetch_after_us {
                 prefetched = true;
-                let next = queue.lock().unwrap().items.front().map(|n| n.src.clone());
+                let next = queue.lock().unwrap().items.front().filter(|n| n.local.is_empty()).map(|n| n.src.clone());
                 if let Some(next) = next {
                     let flag = next.prefetch(|flag| {
                         // Registered before the worker starts; a stop that

@@ -135,8 +135,7 @@ impl Crate {
         .detach();
     }
 
-    /// Fresh Plex listings include ratings. Restored queues, local,
-    /// Jellyfin and kept tracks need album stats for Up Next.
+    /// Read album stats for queued tracks without up-to-date ratings.
     pub(crate) fn request_queue_stats(&mut self, cx: &mut Context<Self>) {
         if let Some(album) = self.playback.now.as_ref().and_then(|now| now.stats_album(&self.offline.kept_parts)) {
             self.request_album_detail(album.to_owned(), cx);
@@ -417,7 +416,7 @@ impl Crate {
             .child(div().w(px(64.0)).flex().justify_end().child("TIME"));
         let rows = tracks.filter(|v| !v.is_empty()).map(|v| {
             let layout = TrackRows::new(v, self.ui.track_heights);
-            let menus = TrackMenus::for_page(format!("album-tabs-{}", album.rating_key), v, &self.focus, window, cx, |i| {
+            let menus = TrackMenus::for_page(format!("album-tabs-{}", album.rating_key), v, window, cx, |i| {
                 self.reveal_track(&layout, Some(i));
             });
             crate::pages::visible_rows(layout.height(), cx.processor(move |this, clip, _, cx| {

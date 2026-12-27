@@ -237,8 +237,10 @@ impl Crate {
                 let before = if i == 0 { prev } else { tracks.get(i - 1) };
                 let mut item = Item { gain: self.level_gain(t), fade_ms: fade_into(before, t, fade_ms), ..self.source(t).into() };
                 if let Some(path) = self.plex.sources.as_ref().and_then(|lib| lib.preferred(t)) {
-                    item.fallback = Some(Box::new(item.src));
-                    item.src = Source::File(path);
+                    item.local.push(crate_audio::audio::LocalCopy::Preferred(path));
+                }
+                if let Some(kept) = self.offline.local(&t.part_key) {
+                    item.local.push(kept);
                 }
                 item
             })
@@ -249,20 +251,13 @@ impl Crate {
     /// track. It still starts at the seek offset, with no preceding fade.
     pub(crate) fn starting_sources(&self, tracks: &[Track], ms: u64) -> Vec<Item> {
         let mut queue = self.sources(tracks, None);
-        if ms > 0 && let Some(first) = queue.first_mut() {
-            let stream = first.fallback.as_deref_mut().unwrap_or(&mut first.src);
-            if let Some(at) = stream.starting_at(ms) {
-                *stream = at;
-            }
+        if ms > 0 && let Some(first) = queue.first_mut() && let Some(at) = first.src.starting_at(ms) {
+            first.src = at;
         }
         queue
     }
 
     fn source(&self, t: &Track) -> Source {
-        // Kept offline (on this server): play the local copy.
-        if let Some(kept) = self.offline.local(&t.part_key) {
-            return Source::File(kept);
-        }
         if crate::providers::external(&t.rating_key) {
             return self.plex.library().and_then(|lib| lib.source(t, self.playback.remote_kbps))
                 .unwrap_or_else(|_| Source::File(Default::default()));
@@ -569,6 +564,7 @@ impl Crate {
         }
         self.status = format!("{} {label}", if next { "Playing next:" } else { "Added to queue:" }).into();
         self.queue_changed();
+        self.request_queue_stats(cx);
         // The queue already ran out (not stopped): carry on with the new tracks.
         if let Some(now) = self.playback.now.as_ref()
             && now.finished
@@ -888,7 +884,7 @@ mod edit_tests {
             let build = |tracks: &[Track]| -> VecDeque<_> {
                 (first..tracks.len()).map(|i| Item {
                     src: Source::File(tracks[i].part_key.clone().into()),
-                    fallback: None,
+                    local: Vec::new(),
                     gain: tracks[i].playlist_item as f32 / 10.0,
                     fade_ms: if tracks[i - 1].album_key == tracks[i].album_key { 0 } else { 3000 },
                 }).collect()

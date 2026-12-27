@@ -138,7 +138,12 @@ impl Now {
 
     pub(crate) fn stats_album(&self, kept_parts: &HashSet<String>) -> Option<&str> {
         let tr = self.tracks.get(self.idx)?;
-        (!tr.from_plex_listing || kept_parts.contains(&tr.part_key)).then_some(tr.album_key.as_str())
+        // Track detail refreshes the playing song. A playlist or mix can
+        // have been open for hours, so its other songs on the same album
+        // still need the album's ratings, even for an in-memory listing.
+        let needs_stats = !tr.from_plex_listing || kept_parts.contains(&tr.part_key)
+            || self.tracks.iter().any(|other| other.album_key == tr.album_key && other.rating_key != tr.rating_key);
+        needs_stats.then_some(tr.album_key.as_str())
     }
 
     /// A queue brought back from the last session: paused, no engine yet.
@@ -848,6 +853,7 @@ impl Crate {
                                 this.fetch_gains(missing, cx);
                             }
                             this.queue_changed();
+                            this.request_queue_stats(cx);
                             // The engine already ran out while we fetched: continue now.
                             if let Some(n) = this.playback.now.as_ref()
                                 && n.finished
@@ -1003,6 +1009,20 @@ mod tests {
         let repeat = now.reserve_gains(&mut retry);
         // Even if this retry fails, it must not start a retry loop.
         assert!(now.finish_gains(repeat, &known).is_empty());
+    }
+
+    #[test]
+    fn cached_plex_playlists_refresh_sibling_ratings_on_playback() {
+        let track = |id: &str, album: &str| Track {
+            rating_key: id.into(), album_key: album.into(), from_plex_listing: true, rating: Some(8.), ..Default::default()
+        };
+        let tracks = vec![track("1", "a"), track("2", "b")];
+        let mut queue = Now::new(String::new(), Some("playlist:1".into()), tracks, 0, vec![0, 1], 1);
+        assert_eq!(queue.stats_album(&HashSet::new()), None);
+        append_radio(&mut queue.tracks, vec![track("3", "a")]);
+        assert_eq!(queue.stats_album(&HashSet::new()), Some("a"));
+        queue.idx = 1;
+        assert_eq!(queue.stats_album(&HashSet::new()), None);
     }
 
     #[test]

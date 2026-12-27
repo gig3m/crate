@@ -32,7 +32,7 @@ pub(crate) struct TrackMenus {
 
 impl TrackMenus {
     pub(crate) fn for_page(
-        key: String, tracks: &[crate::plex::Track], root: &gpui::FocusHandle, window: &mut Window, cx: &mut Context<Crate>, reveal: impl FnOnce(usize),
+        key: String, tracks: &[crate::plex::Track], window: &mut Window, cx: &mut Context<Crate>, reveal: impl FnOnce(usize),
     ) -> Self {
         let state = window.use_keyed_state(gpui::SharedString::from(key), cx, |_, _| Self::default());
         state.update(cx, |menus, cx| {
@@ -48,9 +48,6 @@ impl TrackMenus {
                         Rc::new(TrackMenu { key: tr.rating_key.clone(), focus: cx.focus_handle().tab_stop(true), open: Cell::new(false) })
                     })
                 }).collect();
-                if previous.into_values().flatten().any(|m| m.focus.is_focused(window) || m.open.get()) {
-                    window.focus(root, cx);
-                }
                 menus.items = items;
             }
             let focused = menus.items.iter().position(|menu| menu.focus.is_focused(window));

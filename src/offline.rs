@@ -3,6 +3,7 @@
 //! uses them when present. index.json lists what's kept.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
@@ -134,10 +135,26 @@ struct Receipt {
     damaged: bool,
 }
 
+impl Receipt {
+    fn merge_alias(&mut self, other: Self) {
+        // A read error on a legacy URL can mark the whole file damaged,
+        // but it must never erase another URL's trusted size and hash.
+        let damaged = self.damaged || other.damaged;
+        if self.sha256.is_empty() || (other.damaged && !self.damaged && !other.sha256.is_empty()) {
+            *self = other;
+        }
+        self.damaged = damaged;
+    }
+}
+
 // Playback and Retry only stat the file. Full reads belong to Check files.
 fn usable(path: &std::path::Path, expected: Option<&Receipt>) -> bool {
-    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 &&
-        expected.is_none_or(|r| !r.damaged && r.bytes == m.len()))
+    usable_bytes(path, expected).is_some()
+}
+
+fn usable_bytes(path: &std::path::Path, expected: Option<&Receipt>) -> Option<u64> {
+    let m = path.metadata().ok()?;
+    (m.is_file() && m.len() > 0 && expected.is_none_or(|r| !r.damaged && r.bytes == m.len())).then_some(m.len())
 }
 
 fn present(receipts: &HashMap<String, Receipt>, key: &str) -> bool {
@@ -170,6 +187,11 @@ pub struct Offline {
     pub queue: indexmap::IndexSet<String>,
     pub(crate) total_bytes: u64,
     has_checkable: bool,
+    /// Only filenames currently shared by multiple URLs.
+    aliases: HashMap<String, Vec<String>>,
+    /// Items already claimed by the decoder cannot be replaced by a
+    /// queue refresh. Revoke their copy too if Check files finds damage.
+    issued: RefCell<HashMap<String, Arc<AtomicBool>>>,
     /// Part keys of kept tracks on this server: the only ones played locally.
     pub kept_parts: std::collections::HashSet<String>,
 }
@@ -229,6 +251,22 @@ impl Offline {
         for (i, check) in checks {
             let album = &mut self.index.albums[i];
             changed |= check.apply(album, &mut self.index.receipts);
+            for track in &album.tracks {
+                let Some(receipt) = self.index.receipts.get(&track.part_key) else { continue };
+                if !receipt.damaged && self.aliases.is_empty() {
+                    continue;
+                }
+                let Some(name) = filename(&track.part_key) else { continue };
+                if receipt.damaged && let Some(flag) = self.issued.get_mut().remove(&name) {
+                    flag.store(true, Ordering::Release);
+                }
+                if let Some(parts) = self.aliases.get(&name) {
+                    let receipt = receipt.clone();
+                    for part in parts {
+                        self.index.receipts.insert(part.clone(), receipt.clone());
+                    }
+                }
+            }
             // Offline downloads may be waiting for Plex. Preserve that intent
             // across restarts unless the drive now has a good copy.
             if album.complete {
@@ -252,30 +290,57 @@ impl Offline {
         // A changed URL can still name the same file. In particular, an
         // unreadable or damaged file must not become usable as a legacy
         // download just because the previous URL left the index.
-        let mut retired = HashMap::new();
+        let mut retired: HashMap<String, (String, Receipt)> = HashMap::new();
         for (part, receipt) in self.index.receipts.extract_if(|key, _| !self.kept_parts.contains(key)) {
-            if let Some(name) = filename(&part)
-                && (receipt.damaged || !retired.contains_key(&name))
-            {
+            let Some(name) = filename(&part) else { continue };
+            if let Some((_, known)) = retired.get_mut(&name) {
+                known.merge_alias(receipt);
+            } else {
                 retired.insert(name, (part, receipt));
             }
         }
-        if !retired.is_empty() {
-            let mut claimed = HashSet::new();
-            for key in &self.kept_parts {
-                if let Some(name) = filename(key) && let Some((_, receipt)) = retired.get(&name) {
-                    claimed.insert(name);
-                    // An existing receipt can record a newer successful repair.
-                    self.index.receipts.entry(key.clone()).or_insert_with(|| receipt.clone());
-                }
+        // Keep one integrity decision per physical file. Remember only
+        // collisions so downloads and checks can update all affected URLs.
+        self.aliases.clear();
+        let mut first: HashMap<String, &String> = HashMap::new();
+        for key in &self.kept_parts {
+            let Some(name) = filename(key) else { continue };
+            if let Some(&other) = first.get(&name) {
+                self.aliases.entry(name).or_insert_with(|| vec![other.clone()]).push(key.clone());
+            } else {
+                first.insert(name, key);
             }
-            // The index is saved before unlinking. Keep the receipt across
-            // failed saves, deferred deletion and restarts until the file
-            // is known to be gone. This never makes the part playable.
-            for (name, (part, receipt)) in retired {
-                if !claimed.contains(&name) && !matches!(root.join(name).try_exists(), Ok(false)) {
-                    self.index.receipts.insert(part, receipt);
+        }
+        for (name, key) in first {
+            let previous = retired.remove(&name).map(|(_, receipt)| receipt);
+            let parts = match self.aliases.get(&name) {
+                Some(parts) => parts.as_slice(),
+                None if previous.is_some() => std::slice::from_ref(key),
+                None => continue,
+            };
+            let current = parts.iter().filter_map(|part| self.index.receipts.get(part)).cloned()
+                .reduce(|mut known, other| { known.merge_alias(other); known });
+            // A live checksum may reflect a more recent repair. Fall back
+            // to a retired URL only when no live URL has a checksum.
+            let receipt = match (current, previous) {
+                (Some(mut live), Some(old)) if live.sha256.is_empty() => {
+                    live.merge_alias(old);
+                    live
                 }
+                (Some(known), _) | (None, Some(known)) => known,
+                (None, None) => continue,
+            };
+            for part in parts {
+                self.index.receipts.insert(part.clone(), receipt.clone());
+            }
+        }
+        self.issued.get_mut().retain(|_, flag| Arc::strong_count(flag) > 1);
+        // The index is saved before unlinking. Keep the receipt across
+        // failed saves, deferred deletion and restarts until the file
+        // is known to be gone. This never makes the part playable.
+        for (name, (part, receipt)) in retired {
+            if !matches!(root.join(name).try_exists(), Ok(false)) {
+                self.index.receipts.insert(part, receipt);
             }
         }
     }
@@ -291,12 +356,30 @@ impl Offline {
         }
     }
 
+    fn record_download(&mut self, key: &str, receipt: Receipt) {
+        if let Some(parts) = filename(key).and_then(|name| self.aliases.get(&name)) {
+            for part in parts {
+                self.index.receipts.insert(part.clone(), receipt.clone());
+            }
+        } else {
+            self.index.receipts.insert(key.to_owned(), receipt);
+        }
+    }
+
     /// The local copy of a kept track, if it's on disk.
-    pub fn local(&self, part_key: &str) -> Option<PathBuf> {
+    pub fn local(&self, part_key: &str) -> Option<crate_audio::audio::LocalCopy> {
         if !self.kept_parts.contains(part_key) {
             return None;
         }
-        file_for(part_key).filter(|p| usable(p, self.index.receipts.get(part_key)))
+        self.local_in(part_key, &dir())
+    }
+
+    fn local_in(&self, part_key: &str, root: &std::path::Path) -> Option<crate_audio::audio::LocalCopy> {
+        let name = filename(part_key)?;
+        let path = root.join(&name);
+        let bytes = usable_bytes(&path, self.index.receipts.get(part_key))?;
+        let revoked = self.issued.borrow_mut().entry(name).or_default().clone();
+        Some(crate_audio::audio::LocalCopy::Kept { path, bytes, revoked })
     }
 }
 
@@ -807,7 +890,7 @@ impl Crate {
                     match res {
                         Ok(Ok((bytes, sha256))) => {
                             if this.update(cx, |this, _| {
-                                this.offline.index.receipts.insert(t.part_key.clone(), Receipt { bytes, sha256, damaged: false });
+                                this.offline.record_download(&t.part_key, Receipt { bytes, sha256, damaged: false });
                             }).is_err() {
                                 return;
                             }
@@ -938,6 +1021,100 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         offline.reindex_in(dir.path());
         assert!(offline.index.receipts.is_empty());
+    }
+
+    #[test]
+    fn a_new_alias_cannot_bypass_a_kept_files_damage_record() {
+        let mut index = kept();
+        let part = index.albums[0].tracks[0].part_key.clone();
+        let mut other = index.albums[0].clone();
+        other.key = "compilation".into();
+        let alias = "/library/parts/1/200/new.flac".to_owned();
+        assert_eq!(filename(&part), filename(&alias));
+        other.tracks[0].part_key = alias.clone();
+        index.albums.push(other);
+        index.receipts.insert(part, Receipt { bytes: 9, sha256: "original".into(), damaged: true });
+        let offline = Offline::from_index(index);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"corrupted").unwrap();
+        assert!(usable(file.path(), None));
+        assert!(!usable(file.path(), offline.index.receipts.get(&alias)));
+    }
+
+    #[test]
+    fn check_revokes_claimed_copies_and_repair_reaches_unchecked_aliases() {
+        use crate_audio::audio::LocalCopy;
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = kept();
+        let key = index.albums[0].tracks[0].part_key.clone();
+        let path = dir.path().join(filename(&key).unwrap());
+        std::fs::write(&path, b"original!").unwrap();
+        let original = read_receipt(path.clone()).unwrap().unwrap();
+        let alias = "/library/parts/1/200/new.flac".to_owned();
+        let mut other = index.albums[0].clone();
+        other.key = "compilation".into();
+        other.complete = false;
+        other.tracks[0].part_key = alias.clone();
+        other.tracks[0].prev_part = Some("/library/parts/2/old.flac".into());
+        assert!(!other.can_check());
+        index.albums.push(other);
+        index.receipts.insert(key.clone(), original.clone());
+        index.receipts.insert(alias.clone(), original.clone());
+        let mut offline = Offline::from_index(index);
+        let LocalCopy::Kept { revoked, .. } = offline.local_in(&alias, dir.path()).unwrap() else { unreachable!() };
+        std::fs::write(&path, b"modified!").unwrap();
+        let scan = || check_files(std::iter::once(Some(path.clone())));
+        assert_eq!(offline.apply_checks(1, vec![(0, scan())]), None);
+        assert!(!revoked.load(Ordering::Acquire));
+        assert_eq!(offline.apply_checks(0, vec![(0, scan())]), Some((true, 1)));
+        assert!(revoked.load(Ordering::Acquire));
+        for part in [&key, &alias] {
+            assert!(offline.local_in(part, dir.path()).is_none());
+        }
+        std::fs::write(&path, b"original!").unwrap();
+        offline.record_download(&key, original);
+        offline.reindex_in(dir.path());
+        for part in [&key, &alias] {
+            let LocalCopy::Kept { revoked: fresh, .. } = offline.local_in(part, dir.path()).unwrap() else { unreachable!() };
+            assert!(!fresh.load(Ordering::Acquire));
+        }
+        assert!(revoked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unreadable_alias_never_erases_a_known_checksum() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let scan = || check_files(std::iter::once(Some(file.path().to_owned())));
+        std::fs::write(file.path(), b"original!").unwrap();
+        let expected = read_receipt(file.path().to_owned()).unwrap().unwrap();
+        let mut index = kept();
+        let key = index.albums[0].tracks[0].part_key.clone();
+        let alias = "/library/parts/1/200/read-error.flac".to_owned();
+        let mut other = index.albums[0].clone();
+        other.key = "compilation".into();
+        other.tracks[0].part_key = alias.clone();
+        index.albums.push(other);
+        index.receipts.insert(key, expected.clone());
+        index.receipts.insert(alias, Receipt { bytes: 0, sha256: String::new(), damaged: true });
+        // Both URLs live, only the unreadable URL left, or both URLs replaced.
+        for old_urls in [2, 1, 0] {
+            let mut saved = index.clone();
+            if old_urls < 2 {
+                saved.albums.remove(0);
+            }
+            if old_urls == 0 {
+                saved.albums[0].tracks[0].part_key = "/library/parts/1/replacement.flac".into();
+            }
+            let mut offline = Offline::from_index(saved);
+            assert!(offline.index.receipts.values().all(|r| r.damaged));
+            std::fs::write(file.path(), b"modified!").unwrap();
+            assert_eq!(offline.apply_checks(0, vec![(0, scan())]), Some((true, 1)));
+            let disk = serde_json::to_vec(&offline.index).unwrap();
+            offline = Offline::from_index(serde_json::from_slice(&disk).unwrap());
+            assert!(offline.index.receipts.values().all(|r| r.damaged && r.sha256 == expected.sha256));
+            std::fs::write(file.path(), b"original!").unwrap();
+            assert_eq!(offline.apply_checks(0, vec![(0, scan())]), Some((true, 0)));
+        }
     }
 
     #[test]

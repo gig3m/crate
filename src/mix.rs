@@ -284,7 +284,7 @@ impl Crate {
         let header = self.mix_header(id, cx);
         let rows = (!tracks.is_empty()).then(|| {
             let layout = TrackRows::mix(tracks.len(), window.pixel_snap(px(52.0)).into());
-            let menus = TrackMenus::for_page(format!("mix-tabs-{id}"), tracks, &self.focus, window, cx, |i| {
+            let menus = TrackMenus::for_page(format!("mix-tabs-{id}"), tracks, window, cx, |i| {
                 self.reveal_track(&layout, Some(i));
             });
             let id = id.to_owned();

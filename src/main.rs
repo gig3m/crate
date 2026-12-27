@@ -70,7 +70,7 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Entity, Focusable, Image, SharedString,
+    App, Context, Entity, Image, SharedString,
     Window, div, prelude::*, px, rgb, uniform_list,
     UniformListScrollHandle,
 };
@@ -293,6 +293,14 @@ impl Crate {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Page changes and background refreshes can remove the focused
+        // control or its entire page. Keep shortcuts working without
+        // stealing focus from a newly opened menu or text field.
+        cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(target) = window.focus_lost_restore_target(cx) {
+                window.focus(&target, cx);
+            }
+        }).detach();
         let theme_mode = theme::saved_mode();
         let (theme, theme_gen) = Theme::load(theme_mode);
         apply_component_theme(&theme, Some(window), cx);
@@ -856,15 +864,6 @@ impl Render for Crate {
         // Only the visible page registers visualizer bars and builds rows.
         // Keep the navigation and scroll handles alive behind Now Playing.
         let full_player = self.overlay_shown();
-        // A focused button or menu in the outgoing page disappears from
-        // GPUI's dispatch tree. Keep app shortcuts reachable after either
-        // swap, unless an action already focused a palette or name input.
-        if full_player != self.ui.full_player_visible && !self.ui.palette
-            && (full_player || self.naming.as_ref().is_none_or(|n| !n.input.focus_handle(cx).is_focused(window)))
-        {
-            window.focus(&self.focus, cx);
-        }
-        self.ui.full_player_visible = full_player;
         let main_area = if full_player {
             self.now_playing_view(&t, cx)
         } else if compact && self.ui.compact_playing && self.playback.now.is_some() {
