@@ -167,6 +167,9 @@ impl Index {
     pub fn format(&self, key: &str) -> String {
         self.by_album.get(key).and_then(|ids| ids.first()).map(|k| self.entries[k].codec.to_uppercase()).unwrap_or_default()
     }
+    pub(crate) fn edition_info(&self, key: &str) -> (u32, String) {
+        (self.track_ids(key).map_or(0, |ids| ids.len() as u32), self.format(key))
+    }
     pub fn artist(&self, key: &str) -> Result<ArtistInfo> {
         let ids = self.track_ids(key)?;
         let first = ids.first().context("Artist has no tracks")?;

@@ -85,6 +85,9 @@ impl Crate {
     /// A background refresh reuses the scroll handle. Only an explicit
     /// change to the sort or filters should move the grid to the top.
     pub(crate) fn refresh_library_order(&mut self, cx: &mut Context<Self>) {
+        // Stop downloading superseded listings, even when returning to
+        // the cached order. Keep the generation check for replies in transit.
+        self.lib_reads.cancel();
         self.lib_gen += 1;
         if self.lib_sort == LibSort::Added && self.lib_filters.is_empty() {
             let order = self.plex.sources.as_ref().and_then(|lib| {
@@ -101,7 +104,7 @@ impl Crate {
         let section = crate::section();
         let query = self.lib_filters.iter().map(|f| f.query.as_str()).chain(std::iter::once(self.lib_sort.param())).collect::<Vec<_>>().join("&");
         let albums = self.catalog.albums().clone();
-        let rx = crate::plex_call(move |c| async move { c.album_order(&section, &query, albums).await });
+        let rx = self.lib_reads.read(move |c| async move { c.album_order(&section, &query, albums).await });
         cx.spawn(async move |this, cx| {
             let res = rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("album order request stopped")));
             this.update(cx, |this, cx| {

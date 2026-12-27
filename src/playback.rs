@@ -17,6 +17,11 @@ use crate::{
 /// The full Now Playing queue panel also bounds cover prefetch.
 pub(crate) const UP_NEXT: usize = 9;
 
+struct PendingGain {
+    request: u64,
+    requested_again: bool,
+}
+
 pub(crate) struct Now {
     /// What started playback: an album title or station name.
     pub(crate) context: String,
@@ -56,6 +61,11 @@ pub(crate) struct Now {
     pub(crate) engine_end: usize,
     /// Identifies this queue so late replies (radio refills) can't land on another.
     pub(crate) queue_id: u64,
+    /// Drop outstanding loudness batches when this queue is replaced.
+    gain_reads: crate::services::ReadScope,
+    /// Track key -> outstanding background request in this queue.
+    pending_gains: HashMap<String, PendingGain>,
+    gain_request: u64,
     /// Invalidates drags and clicks whose row indices may have changed.
     edit_seq: u64,
     /// The user stopped, or the engine failed: don't continue on our own.
@@ -69,6 +79,37 @@ pub(crate) struct Now {
 }
 
 impl Now {
+    // Appending to the queue must not cancel a useful read. A later
+    // request can fail or arrive after the decoder opens the earlier track.
+    fn reserve_gains(&mut self, keys: &mut Vec<String>) -> u64 {
+        self.gain_request += 1;
+        keys.retain(|key| {
+            if let Some(pending) = self.pending_gains.get_mut(key) {
+                // An append also requests a retry of failed batches. We
+                // won't know which keys failed until this read finishes.
+                pending.requested_again = true;
+                return false;
+            }
+            self.pending_gains.insert(key.clone(), PendingGain { request: self.gain_request, requested_again: false });
+            true
+        });
+        self.gain_request
+    }
+
+    fn finish_gains(&mut self, request: u64, known: &HashMap<String, crate::plex::Gain>) -> Vec<String> {
+        // Late completions cannot release keys reserved since leveling was
+        // re-enabled. Only an explicit repeat request can trigger a retry.
+        self.pending_gains
+            .extract_if(|_, pending| pending.request == request)
+            .filter_map(|(key, pending)| (pending.requested_again && !known.contains_key(&key)).then_some(key))
+            .collect()
+    }
+
+    fn cancel_gains(&mut self) {
+        self.gain_reads.cancel();
+        self.pending_gains.clear();
+    }
+
     pub(crate) fn queue_version(&self) -> (u64, u64) {
         (self.queue_id, self.edit_seq)
     }
@@ -142,6 +183,9 @@ impl Now {
             refilling: false,
             engine_end: 0,
             queue_id,
+            gain_reads: Default::default(),
+            pending_gains: HashMap::new(),
+            gain_request: 0,
             edit_seq: 0,
             stopped: false,
             timeline: reporting::Timeline::default(),
@@ -318,6 +362,12 @@ impl Crate {
 
     /// Collect only missing keys, without copying the whole queue.
     pub(crate) fn fill_queue_gains(&mut self, from: usize, cx: &mut Context<Self>) {
+        if self.leveling == theme::Leveling::Off {
+            if let Some(now) = self.playback.now.as_mut() {
+                now.cancel_gains();
+            }
+            return;
+        }
         let Some(now) = &self.playback.now else { return };
         self.fetch_gains(self.missing_gains(&now.tracks, from), cx);
     }
@@ -358,15 +408,28 @@ impl Crate {
         }
     }
 
-    fn fetch_gains(&mut self, missing: Vec<String>, cx: &mut Context<Self>) {
+    fn fetch_gains(&mut self, mut missing: Vec<String>, cx: &mut Context<Self>) {
+        let Some(now) = self.playback.now.as_mut() else { return };
+        let queue = now.queue_id;
+        let request = now.reserve_gains(&mut missing);
         if missing.is_empty() {
             return;
         }
-        let rx = plex_call(move |c| async move { c.track_gains(missing).await });
+        let rx = now.gain_reads.read(move |c| async move { c.track_gains(missing).await });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                this.update(cx, |this, _| this.apply_gains(res)).ok();
-            }
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                if let Ok(res) = result {
+                    this.apply_gains(res);
+                }
+                if let Some(now) = this.playback.now.as_mut().filter(|n| n.queue_id == queue) {
+                    let retry = now.finish_gains(request, &this.gains);
+                    if !retry.is_empty() {
+                        this.fetch_gains(retry, cx);
+                    }
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -889,6 +952,53 @@ mod transcode_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appends_keep_outstanding_gains_and_retry_only_released_keys() {
+        let mut now = Now::new(String::new(), None, vec![Track::default()], 0, vec![0], 1);
+        let mut a = vec!["a".into()];
+        let first = now.reserve_gains(&mut a);
+        let mut ab = vec!["b".into(), "a".into()];
+        let second = now.reserve_gains(&mut ab);
+        assert_eq!(ab, ["b"]);
+        // B failed. A is still in flight and should not be requested again.
+        let known = HashMap::from([("a".into(), crate::plex::Gain::default())]);
+        assert!(now.finish_gains(second, &known).is_empty());
+        let mut retry = vec!["a".into(), "b".into()];
+        let third = now.reserve_gains(&mut retry);
+        assert_eq!(retry, ["b"]);
+        assert!(now.finish_gains(first, &known).is_empty());
+        assert_eq!(now.pending_gains.len(), 1);
+
+        now.cancel_gains();
+        let mut again = vec!["b".into()];
+        let replacement = now.reserve_gains(&mut again);
+        assert_eq!(again, ["b"]);
+        assert!(now.finish_gains(third, &known).is_empty());
+        assert_eq!(now.pending_gains["b"].request, replacement);
+    }
+
+    #[test]
+    fn append_during_partial_failure_retries_only_unanswered_keys_once() {
+        let mut now = Now::new(String::new(), None, vec![Track::default()], 0, vec![0], 1);
+        let mut keys: Vec<_> = (0..51).map(|i| i.to_string()).collect();
+        let read = now.reserve_gains(&mut keys);
+        // A failed first batch is still reserved while the second is
+        // pending. Two appends ask for the same keys during this time.
+        for added in ["51", "52"] {
+            let mut more = keys.clone();
+            more.push(added.into());
+            now.reserve_gains(&mut more);
+            assert_eq!(more, [added]);
+        }
+        let known = HashMap::from([("50".into(), crate::plex::Gain::default())]);
+        let mut retry = now.finish_gains(read, &known);
+        assert_eq!(retry.len(), 50);
+        assert!(retry.iter().all(|key| key.parse::<usize>().unwrap() < 50));
+        let repeat = now.reserve_gains(&mut retry);
+        // Even if this retry fails, it must not start a retry loop.
+        assert!(now.finish_gains(repeat, &known).is_empty());
+    }
 
     #[test]
     fn cover_window_tracks_seeks_reordering_and_the_end_of_the_queue() {

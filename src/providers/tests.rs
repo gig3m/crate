@@ -591,6 +591,20 @@ async fn mixed_orders_use_the_displayed_albums_and_keep_ties_and_plex_ranks() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn indexed_edition_counts_preserve_order_repeats_and_unknown_albums() -> Result<()> {
+    let lib = Library::new(Config::default(), false, Connection::open_in_memory()?)?;
+    let mut first = jellyfin::entry("src-j00000000000000000000000000000000", &item())?;
+    first.codec = "flac".into();
+    let mut second = first.clone();
+    second.track.rating_key.push('2');
+    let album = first.track.album_key.clone();
+    *lib.data.write().unwrap() = Arc::new(Index::build(vec![first, second]));
+    let facts = client(lib).edition_info(vec![album.clone(), "src-l-absent".into(), album.clone()]).await?;
+    assert_eq!(facts, [(album.clone(), 2, "FLAC".into()), ("src-l-absent".into(), 0, String::new()), (album, 2, "FLAC".into())]);
+    Ok(())
+}
+
 #[test]
 fn artist_preview_and_album_stats_keep_track_order_plays_and_cleared_ratings() -> Result<()> {
     let lib = Library::new(Config::default(), false, Connection::open_in_memory()?)?;

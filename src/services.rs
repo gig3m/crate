@@ -3,7 +3,7 @@ use crate::{
     mpris::{self, Transport, Update},
     plex, theme,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The music library section key for this account.
 static SECTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -30,6 +30,36 @@ where
         let _ = tx.send(fut.await);
     });
     rx
+}
+
+/// Background reads tied to the lifetime of a queue or the current library
+/// query. Edits and playback commands must always finish through plex_call.
+#[derive(Default)]
+pub(crate) struct ReadScope(watch::Sender<()>);
+
+impl ReadScope {
+    pub(crate) fn cancel(&self) {
+        self.0.send_replace(());
+    }
+
+    pub(crate) fn read<T, F>(&self, f: impl FnOnce(plex::Client) -> F) -> oneshot::Receiver<anyhow::Result<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let (handle, client) = PLEX.get().expect("plex runtime");
+        let (tx, rx) = oneshot::channel();
+        handle.spawn(answer_read(self.0.subscribe(), tx, f(client.clone())));
+        rx
+    }
+}
+
+async fn answer_read<T>(mut cancelled: watch::Receiver<()>, tx: oneshot::Sender<T>, read: impl Future<Output = T>) {
+    tokio::select! {
+        biased;
+        _ = cancelled.changed() => {}
+        result = read => { let _ = tx.send(result); }
+    }
 }
 
 pub(crate) struct Services {
@@ -59,5 +89,35 @@ impl Services {
         let _ = PLEX.set((rt.handle().clone(), client.clone()));
         let channels = plex::start(rt, client, section, library);
         Self { channels, plex, transport_rx, mpris }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn superseded_reads_stop_before_polling_and_in_flight() {
+        let scope = ReadScope::default();
+        let (tx, rx) = oneshot::channel::<()>();
+        let queued = answer_read(scope.0.subscribe(), tx, async { panic!("stale read started") });
+        scope.cancel();
+        queued.await;
+        assert!(rx.await.is_err());
+
+        let (tx, rx) = oneshot::channel();
+        answer_read(scope.0.subscribe(), tx, async { 7 }).await;
+        assert_eq!(rx.await.unwrap(), 7);
+
+        let (started, ready) = oneshot::channel();
+        let (tx, rx) = oneshot::channel::<()>();
+        let running = tokio::spawn(answer_read(scope.0.subscribe(), tx, async move {
+            started.send(()).unwrap();
+            std::future::pending().await
+        }));
+        ready.await.unwrap();
+        drop(scope);
+        tokio::time::timeout(std::time::Duration::from_secs(1), running).await.unwrap().unwrap();
+        assert!(rx.await.is_err());
     }
 }

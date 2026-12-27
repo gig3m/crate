@@ -200,6 +200,7 @@ struct Crate {
     lib_filters: Vec<library::LibFilter>,
     lib_sort: library::LibSort,
     lib_gen: u64,
+    lib_reads: services::ReadScope,
     card_w: f32,
     /// Albums as a list instead of the grid; multi-selected album keys.
     lib_list: bool,
@@ -448,6 +449,7 @@ impl Crate {
             lib_filters: Vec::new(),
             lib_sort: library::LibSort::Added,
             lib_gen: 0,
+            lib_reads: Default::default(),
             card_w: 140.0,
             lib_list: false,
             sonic_progress: None,

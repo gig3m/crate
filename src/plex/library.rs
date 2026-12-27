@@ -1,6 +1,7 @@
 //! Catalog, search, metadata, listening history and sonic recommendations.
 use super::{Album, Client, Envelope, Gain, HubEnvelope, Meta, Track, client::urlencode};
 use anyhow::Context as _;
+use futures_util::{Stream, StreamExt, stream};
 use crate::providers::external;
 
 #[derive(Clone, Debug)]
@@ -129,15 +130,15 @@ pub struct ArtistInfo {
 // Only unpaged album listings require completeness. Other Plex responses
 // intentionally contain a subset of the available metadata.
 #[derive(serde::Deserialize)]
-struct ListingEnvelope {
+struct ListingEnvelope<T> {
     #[serde(rename = "MediaContainer")]
-    listing: Listing,
+    listing: Listing<T>,
 }
 
 #[derive(serde::Deserialize)]
-struct Listing {
+struct Listing<T> {
     #[serde(rename = "Metadata")]
-    metadata: Option<Vec<Meta>>,
+    metadata: Option<Vec<T>>,
     size: Option<serde_json::Value>,
     #[serde(rename = "totalSize")]
     total: Option<serde_json::Value>,
@@ -145,10 +146,28 @@ struct Listing {
 }
 
 fn complete_listing(bytes: &[u8]) -> anyhow::Result<Vec<Meta>> {
+    checked_listing(bytes, |m: &Meta| &m.rating_key)
+}
+
+fn listing_keys(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    // A sort or filter only needs the keys. Still require a valid title,
+    // borrowing it from the response whenever it contains no JSON escapes.
+    #[derive(serde::Deserialize)]
+    struct Key<'a> {
+        #[serde(rename = "ratingKey")]
+        key: String,
+        #[serde(rename = "title", borrow)]
+        _title: std::borrow::Cow<'a, str>,
+    }
+    let rows = checked_listing(bytes, |row: &Key| &row.key)?;
+    Ok(rows.into_iter().map(|row| row.key).collect())
+}
+
+fn checked_listing<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], key: fn(&T) -> &str) -> anyhow::Result<Vec<T>> {
     fn count(value: serde_json::Value) -> anyhow::Result<u64> {
         value.as_u64().or_else(|| value.as_str()?.parse().ok()).context("invalid album count or offset")
     }
-    let ListingEnvelope { listing } = serde_json::from_slice(bytes)?;
+    let ListingEnvelope { listing } = serde_json::from_slice::<ListingEnvelope<T>>(bytes)?;
     let size = listing.size.map(count).transpose()?;
     let total = listing.total.map(count).transpose()?;
     let offset = listing.offset.map(count).transpose()?.unwrap_or(0);
@@ -161,7 +180,8 @@ fn complete_listing(bytes: &[u8]) -> anyhow::Result<Vec<Meta>> {
     }
     let mut keys = std::collections::HashSet::with_capacity(albums.len());
     for album in &albums {
-        anyhow::ensure!(!album.rating_key.trim().is_empty() && keys.insert(&album.rating_key), "missing or duplicate album key");
+        let id = key(album);
+        anyhow::ensure!(!id.trim().is_empty() && keys.insert(id), "missing or duplicate album key");
     }
     Ok(albums)
 }
@@ -172,20 +192,22 @@ fn blur_colors(metadata: &serde_json::Value) -> Option<[u32; 4]> {
 }
 
 impl Client {
-    async fn album_listing(&self, section: &str, filter: &str) -> anyhow::Result<Vec<Meta>> {
+    async fn album_listing<T>(
+        &self, section: &str, filter: &str, decode: fn(&[u8]) -> anyhow::Result<Vec<T>>,
+    ) -> anyhow::Result<Vec<T>> {
         // The whole library in one response: several MB, so a slow remote link gets five minutes.
         let res = self.get_within(&format!("/library/sections/{section}/all?type=9&{filter}"), std::time::Duration::from_secs(300)).await?;
         anyhow::ensure!(res.status() == reqwest::StatusCode::OK, "unexpected album response: {}", res.status());
-        complete_listing(&res.bytes().await?).context("decoding album listing")
+        decode(&res.bytes().await?).context("decoding album listing")
     }
 
     pub async fn albums(&self, section: &str) -> anyhow::Result<Vec<Album>> {
-        Ok(self.album_listing(section, "sort=addedAt:desc").await?.into_iter().map(Meta::into_album).collect())
+        Ok(self.album_listing(section, "sort=addedAt:desc", complete_listing).await?.into_iter().map(Meta::into_album).collect())
     }
 
     /// Album rating keys matching a library filter, e.g. `decade=1990` or `mood=17889`.
     pub async fn plex_album_keys_where(&self, section: &str, filter: &str) -> anyhow::Result<Vec<String>> {
-        Ok(self.album_listing(section, filter).await?.into_iter().map(|m| m.rating_key).collect())
+        self.album_listing(section, filter, listing_keys).await
     }
 
     pub async fn tracks(&self, album_key: &str) -> anyhow::Result<Vec<Track>> {
@@ -197,8 +219,6 @@ impl Client {
     /// Read a selection without serializing every network round trip. The
     /// stream yields one result per input key, in pick order, including failures.
     pub(crate) async fn selected_tracks(&self, keys: Vec<String>) -> Vec<anyhow::Result<Vec<Track>>> {
-        use futures_util::{StreamExt, stream};
-
         stream::iter(keys)
             .map(|key| async move { self.tracks(&key).await })
             .buffered(8)
@@ -242,23 +262,30 @@ impl Client {
     /// Track counts come only with per-album metadata (not the library list).
     pub async fn edition_info(&self, keys: Vec<String>) -> anyhow::Result<Vec<(String, u32, String)>> {
         if keys.iter().any(|k| external(k)) {
-            let mut out = Vec::new();
+            let index = self.sources.as_ref().map(|lib| lib.index());
+            let mut out = Vec::with_capacity(keys.len());
             for key in keys {
-                let count = self.tracks(&key).await.unwrap_or_default().len();
-                let format = self.album_format_short(&key).await.unwrap_or_default();
-                out.push((key, count as u32, format));
+                let (count, format) = if external(&key) {
+                    index.as_ref().map(|i| i.edition_info(&key)).unwrap_or_default()
+                } else {
+                    let tracks = self.tracks(&key).await.unwrap_or_default();
+                    (tracks.len() as u32, self.album_format_short(&key).await.unwrap_or_default())
+                };
+                out.push((key, count, format));
             }
             return Ok(out);
         }
-        let v: serde_json::Value = self.get(&format!("/library/metadata/{}", keys.join(","))).await?.json().await.context("editions")?;
+        let metadata = async {
+            self.get(&format!("/library/metadata/{}", keys.join(","))).await?.json::<serde_json::Value>().await.context("editions")
+        };
+        let (v, formats) = tokio::try_join!(metadata, self.album_formats(keys.clone()))?;
         let counts: std::collections::HashMap<String, u32> = v["MediaContainer"]["Metadata"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|m| Some((m["ratingKey"].as_str()?.to_string(), m["leafCount"].as_u64().unwrap_or(0) as u32)))
             .collect();
-        let formats: std::collections::HashMap<String, String> =
-            self.album_formats(keys.clone()).await.unwrap_or_default().into_iter().collect();
+        let formats: std::collections::HashMap<_, _> = formats.into_iter().collect();
         Ok(keys
             .into_iter()
             .map(|k| (k.clone(), counts.get(&k).copied().unwrap_or(0), formats.get(&k).cloned().unwrap_or_default()))
@@ -291,6 +318,21 @@ impl Client {
         Ok(out)
     }
 
+    // Bound the number of in-flight reads per operation. Yield batches in
+    // input order, including failed batches, even when replies race.
+    fn metadata_batches<'a, T: serde::de::DeserializeOwned + 'a>(
+        &'a self, keys: &'a [String],
+    ) -> impl Stream<Item = (&'a [String], anyhow::Result<T>)> {
+        let requests = keys.chunks(50).map(move |chunk| async move {
+            let read = async {
+                let response = self.get(&format!("/library/metadata/{}", chunk.join(","))).await?;
+                anyhow::Ok(response.json::<T>().await?)
+            };
+            (chunk, read.await)
+        });
+        stream::iter(requests).buffered(4)
+    }
+
     /// Loudness analysis for these tracks, from batched metadata requests.
     /// Tracks Plex hasn't analyzed come back as `Gain::default()`.
     pub async fn track_gains(&self, keys: Vec<String>) -> anyhow::Result<Vec<(String, Gain)>> {
@@ -299,20 +341,20 @@ impl Client {
             v.as_str().and_then(|x| x.parse::<f32>().ok()).or(v.as_f64().map(|f| f as f32)).filter(|f| f.is_finite())
         };
         let mut out = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(50) {
+        let mut batches = self.metadata_batches::<serde_json::Value>(&keys);
+        while let Some((chunk, result)) = batches.next().await {
             // A failed batch loses only its own tracks (they play at unity).
-            let v: serde_json::Value =
-                match async { anyhow::Ok(self.get(&format!("/library/metadata/{}", chunk.join(","))).await?.json().await?) }.await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("[crate] loudness batch: {e:#}");
-                        continue;
-                    }
-                };
-            let mut answered = std::collections::HashSet::new();
+            let v = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[crate] loudness batch: {e:#}");
+                    continue;
+                }
+            };
+            let mut answered = std::collections::HashSet::with_capacity(chunk.len());
             for m in v["MediaContainer"]["Metadata"].as_array().into_iter().flatten() {
                 let Some(key) = m["ratingKey"].as_str() else { continue };
-                answered.insert(key.to_string());
+                answered.insert(key);
                 let streams = m["Media"][0]["Part"][0]["Stream"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let g = streams.iter().find(|s| s["streamType"].as_i64() == Some(2)).map(|a| Gain {
                     // Plex's per-track `gain` repeats the album's; derive the track's from its loudness.
@@ -325,7 +367,7 @@ impl Client {
             }
             // Keys Plex didn't return (deleted, unknown) count as known-unanalyzed,
             // so they aren't refetched on every start.
-            out.extend(chunk.iter().filter(|k| !answered.contains(*k)).map(|k| (k.clone(), Gain::default())));
+            out.extend(chunk.iter().filter(|k| !answered.contains(k.as_str())).map(|k| (k.clone(), Gain::default())));
         }
         Ok(out)
     }
@@ -378,10 +420,9 @@ impl Client {
             out.push((key, rating));
         }
         let mut last_err = None;
-        for chunk in keys.chunks(50) {
-            let env: anyhow::Result<Envelope> =
-                async { Ok(self.get(&format!("/library/metadata/{}", chunk.join(","))).await?.json().await?) }.await;
-            match env {
+        let mut batches = self.metadata_batches::<Envelope>(&keys);
+        while let Some((chunk, result)) = batches.next().await {
+            match result {
                 Ok(env) => {
                     let got: Vec<(String, Option<f32>)> = env.mc.metadata.into_iter().map(|m| (m.rating_key, m.user_rating)).collect();
                     out.extend(chunk.iter().filter(|k| !got.iter().any(|(g, _)| g == *k)).map(|k| (k.clone(), None)));
@@ -898,41 +939,101 @@ mod listing_tests {
         assert_eq!(blur_colors(&serde_json::json!({})), None);
     }
 
-    #[tokio::test]
-    async fn artist_requests_overlap_and_lyrics_survive_a_failed_waveform() {
+    // Hold each group until every request has arrived, then reply in reverse.
+    // Serial requests will time out rather than accidentally passing on a fast host.
+    async fn reply_in_groups(
+        listener: tokio::net::TcpListener,
+        sizes: &[usize],
+        reply: impl Fn(&str) -> (u16, &'static str),
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for &count in sizes {
+            let mut replies = Vec::new();
+            for _ in 0..count {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+                }
+                let (code, body) = reply(head.split_whitespace().nth(1).unwrap());
+                replies.push((reader.into_inner(), code, body));
+            }
+            for (mut stream, code, body) in replies.into_iter().rev() {
+                let response = format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_batches_overlap_and_keep_failures_separate_from_missing_tracks() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), String::new());
-        let server = async {
-            // Hold each pair until both requests have arrived, in either order.
-            for count in [2, 1, 2] {
-                let mut replies = Vec::new();
-                for _ in 0..count {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let mut reader = BufReader::new(stream);
-                    let mut head = String::new();
-                    while !head.ends_with("\r\n\r\n") {
-                        assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
-                    }
-                    let path = head.split_whitespace().nth(1).unwrap();
-                    let (code, body) = match path {
-                        "/library/metadata/1" => (200, r#"{"MediaContainer":{"Metadata":[{"title":"Band"}]}}"#),
-                        p if p.starts_with("/library/sections/3/all?type=10&artist.id=1&") => (200, r#"{"MediaContainer":{"Metadata":[]}}"#),
-                        "/library/metadata/2" => (200, r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
-                            {"streamType":2,"id":5},{"streamType":4,"key":"/lyrics","provider":"Test"}
-                        ]}]}]}]}}"#),
-                        "/library/streams/5/levels?subsample=3" => (503, ""),
-                        "/lyrics" => (200, "[00:01.00]Example"),
-                        _ => panic!("unexpected request {path}"),
-                    };
-                    replies.push((reader.into_inner(), code, body));
-                }
-                for (mut stream, code, body) in replies {
-                    let reply = format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-                    stream.write_all(reply.as_bytes()).await.unwrap();
-                }
+        let server = reply_in_groups(listener, &[4, 1, 4, 1, 1], |path| {
+            let ids = path.strip_prefix("/library/metadata/").unwrap();
+            let first = ids.split(',').next().unwrap();
+            assert_eq!(ids.split(',').count(), if first == "200" || first == "999" { 1 } else { 50 });
+            match first {
+                "0" => (200, r#"{"MediaContainer":{"Metadata":[{"ratingKey":"0","title":"A","userRating":"8",
+                    "Media":[{"Part":[{"key":"a","Stream":[{"streamType":2,"loudness":"-13","peak":0.9}]}]}]}]}}"#),
+                "50" | "999" => (503, ""),
+                "100" => (200, r#"{"MediaContainer":{"Metadata":[]}}"#),
+                "150" => (200, "malformed"),
+                "200" => (200, r#"{"MediaContainer":{"Metadata":[{"ratingKey":"200","title":"Z","userRating":4}]}}"#),
+                _ => panic!("unexpected request {path}"),
             }
+        });
+        let requests = async {
+            let keys = || (0..201).map(|i| i.to_string()).collect();
+            let gains = client.track_gains(keys()).await.unwrap();
+            assert_eq!(gains.len(), 101);
+            assert_eq!(gains[0].1.track_db, Some(-5.0));
+            assert_eq!(gains[0].1.track_peak, Some(0.9));
+            assert_eq!(gains[50], ("100".into(), Gain::default()));
+            assert_eq!(gains[100], ("200".into(), Gain::default()));
+            let ratings = client.ratings(keys()).await.unwrap();
+            assert_eq!(ratings.len(), 101);
+            assert_eq!(ratings[49], ("0".into(), Some(8.0)));
+            assert_eq!(ratings[50], ("100".into(), None));
+            assert_eq!(ratings[100], ("200".into(), Some(4.0)));
+            assert!(client.ratings(vec!["999".into()]).await.is_err());
         };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(server, requests) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn edition_counts_and_formats_overlap_and_keep_the_requested_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let server = reply_in_groups(listener, &[3, 1], |path| match path {
+            "/library/metadata/2,1" => (200, r#"{"MediaContainer":{"Metadata":[{"ratingKey":"1","leafCount":7},{"ratingKey":"2","leafCount":9}]}}"#),
+            p if p.starts_with("/library/metadata/2/children?") => (503, ""),
+            p if p.starts_with("/library/metadata/1/children?") => (200, r#"{"MediaContainer":{"Metadata":[{"ratingKey":"8"}]}}"#),
+            "/library/metadata/8" => (200, r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[{"streamType":2,"codec":"flac"}]}]}]}]}}"#),
+            _ => panic!("unexpected request {path}"),
+        });
+        let requests = async {
+            let facts = client.edition_info(vec!["2".into(), "1".into()]).await.unwrap();
+            assert_eq!(facts, [("2".into(), 9, String::new()), ("1".into(), 7, "FLAC".into())]);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(server, requests) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn artist_requests_overlap_and_lyrics_survive_a_failed_waveform() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let server = reply_in_groups(listener, &[2, 1, 2], |path| match path {
+            "/library/metadata/1" => (200, r#"{"MediaContainer":{"Metadata":[{"title":"Band"}]}}"#),
+            p if p.starts_with("/library/sections/3/all?type=10&artist.id=1&") => (200, r#"{"MediaContainer":{"Metadata":[]}}"#),
+            "/library/metadata/2" => (200, r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
+                {"streamType":2,"id":5},{"streamType":4,"key":"/lyrics","provider":"Test"}
+            ]}]}]}]}}"#),
+            "/library/streams/5/levels?subsample=3" => (503, ""),
+            "/lyrics" => (200, "[00:01.00]Example"),
+            _ => panic!("unexpected request {path}"),
+        });
         let requests = async {
             assert_eq!(client.artist("1", "3").await.unwrap().title, "Band");
             let detail = client.track_detail("2", 3).await.unwrap();
@@ -954,10 +1055,14 @@ mod listing_tests {
             r#"{"totalSize":2,"size":1,"Metadata":[{"ratingKey":"1","title":"A"}]}"#,
             r#"{"offset":1,"Metadata":[{"ratingKey":"1","title":"A"}]}"#,
             r#"{"Metadata":[{"title":"missing key"}]}"#,
+            r#"{"Metadata":[{"ratingKey":" ","title":"blank key"}]}"#,
+            r#"{"Metadata":[{"ratingKey":"1"}]}"#,
+            r#"{"Metadata":[{"ratingKey":"1","title":123}]}"#,
             r#"{"Metadata":[{"ratingKey":"1","title":"A"},{"ratingKey":"1","title":"B"}]}"#,
         ] {
             let bytes = format!(r#"{{"MediaContainer":{body}}}"#);
             assert!(complete_listing(bytes.as_bytes()).is_err(), "accepted {body}");
+            assert!(listing_keys(bytes.as_bytes()).is_err(), "accepted order {body}");
         }
     }
 
@@ -966,8 +1071,11 @@ mod listing_tests {
         for body in [r#"{"size":0}"#, r#"{"Metadata":[]}"#, r#"{"totalSize":"0"}"#] {
             let bytes = format!(r#"{{"MediaContainer":{body}}}"#);
             assert!(complete_listing(bytes.as_bytes()).unwrap().is_empty());
+            assert!(listing_keys(bytes.as_bytes()).unwrap().is_empty());
         }
         let bytes = br#"{"MediaContainer":{"size":"1","totalSize":1,"offset":0,"Metadata":[{"ratingKey":"1","title":"New"}]}}"#;
         assert_eq!(complete_listing(bytes).unwrap()[0].title, "New");
+        let bytes = br#"{"MediaContainer":{"Metadata":[{"ratingKey":"2","title":"A \"quote\""},{"ratingKey":"1","title":"B"}]}}"#;
+        assert_eq!(listing_keys(bytes).unwrap(), ["2", "1"]);
     }
 }
