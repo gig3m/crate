@@ -30,16 +30,16 @@ fn queue_updates_reject_stale_edits_and_skip_opened_gains() {
         stats: Arc::default(),
         events: mpsc::channel().1,
         cmd: pw::channel::channel().0,
-        queue: Arc::new(Mutex::new(Queue { items: items.into(), started: 0, closed: false })),
+        queue: Arc::new(Mutex::new(Queue { items: items.into(), ..Default::default() })),
     };
     let gains = [0.1, 0.2, 0.3];
     // Simulate the decoder opening the first track while the UI prepares
     // an edit and computes loudness. The remaining gains still line up.
     {
         let mut q = engine.queue.lock().unwrap();
-        q.started += 1;
-        q.items.pop_front();
+        q.claim().unwrap();
     }
+    assert!(engine.opening_file());
     assert!(!engine.edit_upcoming(0, 3, |_| panic!("stale cursor")));
     assert!(!engine.edit_upcoming(1, 3, |_| panic!("stale length")));
     engine.set_upcoming_gains(0, &gains);
@@ -77,7 +77,7 @@ fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
     let dir = tempfile::tempdir().unwrap();
     let first = wav(dir.path(), 8192);
     let next = wav(dir.path(), -8192);
-    let queue = Arc::new(Mutex::new(Queue { items: [first].into(), started: 0, closed: false }));
+    let queue = Arc::new(Mutex::new(Queue { items: [first].into(), ..Default::default() }));
     let stats = Arc::new(Stats::default());
     let (ev, events) = mpsc::channel();
     let (cmd, rx) = pw::channel::channel();
@@ -106,6 +106,7 @@ fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
             }
             // Decoder has claimed the first item and is waiting for this ack.
             assert_eq!(engine.started(), 1);
+            assert!(!engine.opening_file());
             for _ in 0..50 {
                 assert!(engine.append(vec![Source::File("discarded".into()).into()]));
                 assert!(engine.replace_upcoming(1, vec![]));
@@ -165,7 +166,7 @@ fn rapid_skips_cancel_pending_output_without_reporting_a_failure() {
     pw::init();
     let dir = tempfile::tempdir().unwrap();
     for offset in 0..12 {
-        let queue = Arc::new(Mutex::new(Queue { items: [wav(dir.path(), 8192)].into(), started: 0, closed: false }));
+        let queue = Arc::new(Mutex::new(Queue { items: [wav(dir.path(), 8192)].into(), ..Default::default() }));
         let stats = Arc::new(Stats::default());
         let (ev, events) = mpsc::channel();
         let (cmd, rx) = pw::channel::channel();

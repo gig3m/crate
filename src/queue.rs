@@ -330,13 +330,15 @@ impl Crate {
 
     /// Hand the engine the tracks it hasn't opened yet, in `now.tracks` order.
     /// Retries if the decoder opens a track meanwhile.
-    pub(crate) fn sync_upcoming(&mut self) {
+    /// False if the engine kept advancing and still owns the previous sources.
+    pub(crate) fn sync_upcoming(&mut self) -> bool {
         for _ in 0..5 {
-            let Some(started) = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started()) else { return };
+            let Some(started) = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started()) else { return true };
             if self.hand_over(started) {
-                return;
+                return true;
             }
         }
+        false
     }
 
     /// Replace the engine's unopened tracks with `now.tracks` from the point

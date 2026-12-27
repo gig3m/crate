@@ -276,12 +276,25 @@ enum Cmd {
 
 /// Tracks the decoder hasn't opened yet. The decoder pops from the front;
 /// the caller can append (radio refills) or replace what's left (shuffle).
+#[derive(Default)]
 struct Queue {
     items: VecDeque<Item>,
     /// Tracks the decoder has opened (= the next track's engine index).
     started: usize,
     /// The decoder reached the end and is winding down: no more changes.
     closed: bool,
+    /// The decoder claimed a file but hasn't acquired a readable handle yet.
+    opening_file: bool,
+}
+
+impl Queue {
+    fn claim(&mut self) -> Option<(usize, Item)> {
+        let item = self.items.pop_front();
+        self.opening_file = matches!(item, Some(Item { src: Source::File(_), .. }));
+        let index = self.started;
+        self.started += usize::from(item.is_some());
+        item.map(|item| (index, item))
+    }
 }
 
 pub struct Engine {
@@ -358,6 +371,13 @@ impl Engine {
         self.queue.lock().unwrap().closed
     }
 
+    /// After replacing the unopened queue, wait for any file already
+    /// claimed by the decoder before unlinking its old path.
+    pub fn opening_file(&self) -> bool {
+        let q = self.queue.lock().unwrap();
+        !q.closed && q.opening_file
+    }
+
     /// How many tracks the decoder has opened so far.
     pub fn started(&self) -> usize {
         self.queue.lock().unwrap().started
@@ -418,7 +438,7 @@ impl Engine {
     /// Like `play`, starting `start_ms` into the first track.
     pub fn play_from(queue: Vec<Item>, start_ms: u64, target: Option<String>) -> anyhow::Result<Self> {
         let stats = Arc::new(Stats::default());
-        let queue = Arc::new(Mutex::new(Queue { items: queue.into(), started: 0, closed: false }));
+        let queue = Arc::new(Mutex::new(Queue { items: queue.into(), ..Default::default() }));
         let (ev_tx, events) = mpsc::channel();
         let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
 
@@ -513,13 +533,7 @@ fn decoder_thread(
     let track_limit: Option<f64> = std::env::var("CRATE_TRACK_LIMIT").ok().and_then(|v| v.parse().ok());
 
     'tracks: loop {
-        let popped = {
-            let mut q = queue.lock().unwrap();
-            q.items.pop_front().map(|src| {
-                q.started += 1;
-                (q.started - 1, src)
-            })
-        };
+        let popped = queue.lock().unwrap().claim();
         let (index, item) = match popped {
             Some(next) => next,
             None => {
@@ -546,9 +560,8 @@ fn decoder_thread(
                     }
                     {
                         let mut q = queue.lock().unwrap();
-                        if let Some(src) = q.items.pop_front() {
-                            q.started += 1;
-                            next = Some((q.started - 1, src));
+                        if let Some(claimed) = q.claim() {
+                            next = Some(claimed);
                             break;
                         }
                         if prod.slots() >= cap {
@@ -659,6 +672,11 @@ fn decoder_thread(
             }
             Err(e) => return Err(e),
         };
+        // The open handle survives unlink. A failed attempt keeps the
+        // claim through the retry, up to the next claim or engine close.
+        if matches!(src, Source::File(_)) {
+            queue.lock().unwrap().opening_file = false;
+        }
         let Some(CodecParameters::Audio(params)) = &track.codec_params else {
             track_failed!('tracks, 0, anyhow::anyhow!("not audio"))
         };

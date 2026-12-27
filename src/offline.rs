@@ -3,7 +3,7 @@
 //! uses them when present. index.json lists what's kept.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -54,24 +54,19 @@ impl KeptTrack {
     }
 }
 
-/// Whether any kept album (other than `except`) still uses `part` as its
-/// current or previous file.
-fn part_in_use(index: &Index, part: &str, except: Option<(&str, &str)>) -> bool {
-    index.albums.iter().any(|a| {
-        a.tracks.iter().any(|t| {
-            if except.is_some_and(|(ak, tk)| ak == a.key && tk == t.rating_key) {
-                return false;
-            }
-            t.part_key == part || t.prev_part.as_deref() == Some(part)
-        })
-    })
+/// A replacement may have been queued using the previous offline copy.
+struct Replacement {
+    track: String,
+    old: String,
+    new: String,
 }
 
-/// Delete a kept file (and any partial download of it).
-fn delete_part(part: &str) {
-    if let Some(p) = file_for(part) {
-        let _ = std::fs::remove_file(crate::plex::partial_path(&p));
-        let _ = std::fs::remove_file(&p);
+fn update_queued_parts(tracks: &mut [Track], changes: &[Replacement]) {
+    let parts: HashMap<_, _> = changes.iter().map(|r| ((r.track.as_str(), r.old.as_str()), &r.new)).collect();
+    for track in tracks {
+        if let Some(&new) = parts.get(&(track.rating_key.as_str(), track.part_key.as_str())) {
+            track.part_key.clone_from(new);
+        }
     }
 }
 
@@ -168,6 +163,7 @@ pub struct Offline {
     pub index: Index,
     pub(crate) checking: bool,
     revision: u64,
+    save_failed: bool,
     pub job: Option<Job>,
     // Preserve download order while letting visible rows check membership directly.
     pub queue: indexmap::IndexSet<String>,
@@ -248,7 +244,39 @@ impl Offline {
         self.total_bytes = self.index.albums.iter().map(|a| a.bytes).sum();
         self.has_checkable = self.index.albums.iter().any(KeptAlbum::can_check);
         self.kept_parts = self.index.albums.iter().flat_map(|a| a.tracks.iter().flat_map(|t| std::iter::once(t.part_key.clone()).chain(t.prev_part.clone()))).collect();
-        self.index.receipts.retain(|key, _| self.kept_parts.contains(key));
+        // A changed URL can still name the same file. In particular, an
+        // unreadable or damaged file must not become usable as a legacy
+        // download just because the previous URL left the index.
+        let mut retired = HashMap::new();
+        for (part, receipt) in self.index.receipts.extract_if(|key, _| !self.kept_parts.contains(key)) {
+            if let Some(name) = filename(&part)
+                && (receipt.damaged || !retired.contains_key(&name))
+            {
+                retired.insert(name, receipt);
+            }
+        }
+        if !retired.is_empty() {
+            for key in &self.kept_parts {
+                // An existing receipt can record a newer successful repair.
+                if !self.index.receipts.contains_key(key)
+                    && let Some(name) = filename(key)
+                    && let Some(receipt) = retired.get(&name)
+                {
+                    self.index.receipts.insert(key.clone(), receipt.clone());
+                }
+            }
+        }
+    }
+
+    fn exclude_kept_files(&self, names: &mut HashSet<String>) {
+        for part in &self.kept_parts {
+            if let Some(name) = filename(part) {
+                names.remove(&name);
+            }
+            if names.is_empty() {
+                break;
+            }
+        }
     }
 
     /// The local copy of a kept track, if it's on disk.
@@ -293,12 +321,15 @@ pub fn dir() -> PathBuf {
     base.join("crate/offline").join(SCOPE.get().map(String::as_str).unwrap_or("default"))
 }
 
-/// Where a part's file lives once kept: `/library/parts/<numeric id>/...`;
-/// anything else isn't kept (two tracks must never share a file).
 pub fn file_for(part_key: &str) -> Option<PathBuf> {
+    filename(part_key).map(|name| dir().join(name))
+}
+
+/// Different Plex URLs can refer to the same numeric part and extension.
+fn filename(part_key: &str) -> Option<String> {
     if crate::providers::jelly(part_key) {
         if part_key.len() < 140 && part_key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) {
-            return Some(dir().join(format!("part-{part_key}")));
+            return Some(format!("part-{part_key}"));
         }
         return None;
     }
@@ -309,7 +340,7 @@ pub fn file_for(part_key: &str) -> Option<PathBuf> {
     }
     let id = id.filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))?;
     let ext = part_key.rsplit('.').next().filter(|e| (1..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin");
-    Some(dir().join(format!("part-{id}.{ext}")))
+    Some(format!("part-{id}.{ext}"))
 }
 
 /// Set when the index couldn't be read this session: saving would overwrite it.
@@ -433,10 +464,65 @@ impl Crate {
         self.offline.revision += 1;
         self.offline.reindex();
         if let Err(e) = save(&self.offline.index) {
+            self.offline.save_failed = true;
             self.status = format!("Couldn't save the offline list: {e}").into();
             return false;
         }
+        self.offline.save_failed = false;
         true
+    }
+
+    fn save_replacements(&mut self, changes: Vec<Replacement>, cx: &mut Context<Self>) {
+        if !changes.is_empty() && let Some(now) = &mut self.playback.now {
+            update_queued_parts(&mut now.tracks, &changes);
+        }
+        self.save_offline_sources(changes.into_iter().map(|r| r.old), cx);
+    }
+
+    fn save_offline_sources(&mut self, retired: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {
+        let saved = self.save_offline();
+        let synced = self.sync_upcoming();
+        if saved {
+            let mut names: HashSet<_> = retired.into_iter().filter_map(|part| filename(&part)).collect();
+            if !names.is_empty() {
+                self.offline.exclude_kept_files(&mut names);
+            }
+            self.retire_files(names, synced, cx);
+        }
+    }
+
+    fn retire_files(&mut self, mut names: HashSet<String>, synced: bool, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        // A decoder can advance through every handover attempt, or have
+        // claimed a file without opening it yet. Never wait on the UI thread.
+        if !synced || self.playback.engine.as_ref().is_some_and(|e| e.opening_file()) {
+            let revision = self.offline.revision;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                this.update(cx, |this, cx| {
+                    // A later failed save leaves the previous disk index
+                    // authoritative. Never delete against unsaved changes.
+                    if this.offline.save_failed {
+                        return;
+                    }
+                    let changed = revision != this.offline.revision;
+                    if changed {
+                        this.offline.exclude_kept_files(&mut names);
+                    }
+                    let ready = (synced && !changed) || this.sync_upcoming();
+                    this.retire_files(names, ready, cx);
+                }).ok();
+            }).detach();
+            return;
+        }
+        let root = dir();
+        for name in names {
+            let path = root.join(name);
+            let _ = std::fs::remove_file(crate::plex::partial_path(&path));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// A restored file can clear a failure. Downloads require Retry, including
@@ -569,25 +655,23 @@ impl Crate {
         let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == album_key) else { return };
         let mut changed = false;
         let mut refetch = false;
-        let mut orphans: Vec<String> = Vec::new();
+        let mut orphans = Vec::new();
         for k in &mut a.tracks {
             if let Some(t) = tracks.iter().find(|t| t.rating_key == k.rating_key) {
                 if t.part_key != k.part_key && file_for(&t.part_key).is_some() {
-                    if k.prev_part.as_deref() == Some(t.part_key.as_str()) {
-                        // Back to the file still kept: nothing to fetch; the
-                        // replacement that never finished is dropped.
-                        orphans.push(std::mem::replace(&mut k.part_key, t.part_key.clone()));
+                    let old = std::mem::replace(&mut k.part_key, t.part_key.clone());
+                    let reverted = k.prev_part.as_deref() == Some(t.part_key.as_str());
+                    if reverted {
+                        // Back to the original file. Discard the unfinished replacement.
                         k.prev_part = None;
                     } else {
-                        if k.prev_part.is_none() && present(&self.offline.index.receipts, &k.part_key) {
-                            // Keep the old file playable until the new one lands.
-                            k.prev_part = Some(k.part_key.clone());
-                        } else {
-                            // A replacement replaced again: the middle one goes.
-                            orphans.push(k.part_key.clone());
-                        }
-                        k.part_key = t.part_key.clone();
                         refetch = true;
+                    }
+                    if !reverted && k.prev_part.is_none() && present(&self.offline.index.receipts, &old) {
+                        // Keep the old file playable until the new one lands.
+                        k.prev_part = Some(old);
+                    } else {
+                        orphans.push(Replacement { track: k.rating_key.clone(), old, new: t.part_key.clone() });
                     }
                     k.title = t.title.clone();
                     changed = true;
@@ -616,11 +700,6 @@ impl Crate {
                 self.offline.queue.insert(album_key.to_string());
             }
         }
-        for part in orphans {
-            if !part_in_use(&self.offline.index, &part, None) {
-                delete_part(&part);
-            }
-        }
         // Back on files that are all kept: complete again.
         if retired_parts && !refetch && let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == album_key) {
             a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| present(&self.offline.index.receipts, &t.part_key));
@@ -628,11 +707,10 @@ impl Crate {
                 a.failed = None;
             }
         }
-        if changed {
+        if retired_parts {
+            self.save_replacements(orphans, cx);
+        } else if changed {
             self.save_offline();
-            if retired_parts {
-                self.sync_upcoming();
-            }
         }
         if refetch {
             self.pump_offline(cx);
@@ -664,16 +742,7 @@ impl Crate {
         self.offline.queue.shift_remove(key);
         if let Some(pos) = self.offline.index.albums.iter().position(|a| a.key == key) {
             let a = self.offline.index.albums.remove(pos);
-            // Keep files another kept album still uses (the same part in a compilation).
-            for part in a.tracks.iter().flat_map(|t| std::iter::once(t.part_key.clone()).chain(t.prev_part.clone())) {
-                if !part_in_use(&self.offline.index, &part, None) {
-                    delete_part(&part);
-                }
-            }
-            self.save_offline();
-            // Queued items can keep their source across edits. Replace
-            // any unopened file references as soon as we remove the files.
-            self.sync_upcoming();
+            self.save_offline_sources(a.tracks.into_iter().flat_map(|t| std::iter::once(t.part_key).chain(t.prev_part)), cx);
         }
         cx.notify();
     }
@@ -759,7 +828,7 @@ impl Crate {
                 let cancelled = cancel.load(Ordering::Relaxed);
                 this.offline.job = None;
                 let failed = failed.filter(|_| !cancelled);
-                let mut done_with: Vec<(String, String)> = Vec::new();
+                let mut done_with = Vec::new();
                 if let Some(a) = this.offline.index.albums.iter_mut().find(|a| a.key == key) {
                     a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| present(&this.offline.index.receipts, &t.part_key));
                     // Replaced files are no longer needed once their new
@@ -770,23 +839,16 @@ impl Crate {
                         {
                             t.prev_part = None;
                             if prev != t.part_key {
-                                done_with.push((t.rating_key.clone(), prev));
+                                done_with.push(Replacement { track: t.rating_key.clone(), old: prev, new: t.part_key.clone() });
                             }
                         }
                     }
                     a.failed = if a.complete { None } else { failed.clone() };
                 }
-                // Only once nothing kept still uses them (a compilation's shared part).
-                for (track, prev) in done_with {
-                    if !part_in_use(&this.offline.index, &prev, Some((&key, &track))) {
-                        delete_part(&prev);
-                    }
-                }
                 if let Some(a) = this.offline.index.albums.iter_mut().find(|a| a.key == key) {
                     a.bytes = album_bytes(a);
                 }
-                this.save_offline();
-                this.sync_upcoming();
+                this.save_replacements(done_with, cx);
                 if let Some(e) = failed {
                     this.status = format!("Offline download stopped: {e}").into();
                 }
@@ -831,6 +893,76 @@ mod tests {
         assert_eq!(state.index.albums.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a", "c", "b"]);
         assert_eq!(state.kept_parts.len(), 3);
         assert!(state.index.albums[0].complete);
+    }
+
+    #[test]
+    fn removing_a_damaged_alias_keeps_the_other_albums_repaired_receipt() {
+        let mut offline = Offline::from_index(kept());
+        let repaired = offline.index.albums[0].tracks[0].part_key.clone();
+        let old = "/library/parts/1/200/old.flac".to_string();
+        offline.index.receipts.insert(old, Receipt { bytes: 9, sha256: "old".into(), damaged: true });
+        offline.index.receipts.insert(repaired.clone(), Receipt { bytes: 9, sha256: "repaired".into(), damaged: false });
+        offline.reindex();
+        let receipt = &offline.index.receipts[&repaired];
+        assert!(!receipt.damaged);
+        assert_eq!(receipt.sha256, "repaired");
+    }
+
+    #[test]
+    fn changing_the_url_of_a_damaged_file_preserves_its_receipt() {
+        let mut offline = Offline::from_index(kept());
+        let track = &mut offline.index.albums[0].tracks[0];
+        let replacement = "/library/parts/1/200/new.flac".to_string();
+        let old = std::mem::replace(&mut track.part_key, replacement.clone());
+        offline.index.receipts.insert(old.clone(), Receipt { bytes: 9, sha256: "original".into(), damaged: true });
+        offline.reindex();
+        assert!(!offline.index.receipts.contains_key(&old));
+        let receipt = &offline.index.receipts[&replacement];
+        assert!(receipt.damaged);
+        assert_eq!(receipt.sha256, "original");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"corrupted").unwrap();
+        assert!(usable(file.path(), None));
+        assert!(!usable(file.path(), Some(receipt)));
+    }
+
+    #[test]
+    fn queued_replacements_match_both_the_track_and_the_previous_part() {
+        let song = kept().albums[0].to_tracks().pop().unwrap();
+        let mut tracks = vec![song; 4];
+        tracks[1].rating_key = "other".into();
+        tracks[2].part_key = "newer".into();
+        let old = tracks[0].part_key.clone();
+        let replacement = Replacement { track: "r".into(), old: old.clone(), new: "new".into() };
+        update_queued_parts(&mut tracks, &[replacement]);
+        assert_eq!(tracks.iter().map(|t| t.part_key.as_str()).collect::<Vec<_>>(), ["new", old.as_str(), "newer", "new"]);
+    }
+
+    #[test]
+    fn reindex_protects_shared_current_and_previous_files_until_the_last_reference_is_gone() {
+        let mut index = kept();
+        let part = index.albums[0].tracks[0].part_key.clone();
+        let mut other = index.albums[0].clone();
+        other.key = "compilation".into();
+        index.albums.push(other);
+        let mut offline = Offline::from_index(index);
+        let deletable = |offline: &Offline| {
+            let mut names = HashSet::from([filename("/library/parts/1/200/new.flac").unwrap(), "part-2.flac".into()]);
+            offline.exclude_kept_files(&mut names);
+            names
+        };
+        offline.index.albums.remove(0);
+        offline.reindex();
+        assert_eq!(deletable(&offline), HashSet::from(["part-2.flac".into()]));
+        assert!(offline.kept_parts.contains(&part));
+        let track = &mut offline.index.albums[0].tracks[0];
+        track.prev_part = Some(std::mem::replace(&mut track.part_key, "/library/parts/2/b.flac".into()));
+        offline.reindex();
+        assert!(offline.kept_parts.contains(&part));
+        assert!(deletable(&offline).is_empty());
+        offline.index.albums[0].tracks[0].prev_part = None;
+        offline.reindex();
+        assert_eq!(deletable(&offline), HashSet::from(["part-1.flac".into()]));
     }
 
     #[test]
