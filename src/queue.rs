@@ -235,7 +235,12 @@ impl Crate {
             .enumerate()
             .map(|(i, t)| {
                 let before = if i == 0 { prev } else { tracks.get(i - 1) };
-                Item { src: self.source(t), gain: self.level_gain(t), fade_ms: fade_into(before, t, fade_ms) }
+                let mut item = Item { gain: self.level_gain(t), fade_ms: fade_into(before, t, fade_ms), ..self.source(t).into() };
+                if let Some(path) = self.plex.sources.as_ref().and_then(|lib| lib.preferred(t)) {
+                    item.fallback = Some(Box::new(item.src));
+                    item.src = Source::File(path);
+                }
+                item
             })
             .collect()
     }
@@ -244,16 +249,16 @@ impl Crate {
     /// track. It still starts at the seek offset, with no preceding fade.
     pub(crate) fn starting_sources(&self, tracks: &[Track], ms: u64) -> Vec<Item> {
         let mut queue = self.sources(tracks, None);
-        if ms > 0 && let Some(first) = queue.first_mut() && let Some(at) = first.src.starting_at(ms) {
-            first.src = at;
+        if ms > 0 && let Some(first) = queue.first_mut() {
+            let stream = first.fallback.as_deref_mut().unwrap_or(&mut first.src);
+            if let Some(at) = stream.starting_at(ms) {
+                *stream = at;
+            }
         }
         queue
     }
 
     fn source(&self, t: &Track) -> Source {
-        if let Some(path) = self.plex.sources.as_ref().and_then(|lib| lib.preferred(t)) {
-            return Source::File(path);
-        }
         // Kept offline (on this server): play the local copy.
         if let Some(kept) = self.offline.local(&t.part_key) {
             return Source::File(kept);
@@ -883,6 +888,7 @@ mod edit_tests {
             let build = |tracks: &[Track]| -> VecDeque<_> {
                 (first..tracks.len()).map(|i| Item {
                     src: Source::File(tracks[i].part_key.clone().into()),
+                    fallback: None,
                     gain: tracks[i].playlist_item as f32 / 10.0,
                     fade_ms: if tracks[i - 1].album_key == tracks[i].album_key { 0 } else { 3000 },
                 }).collect()

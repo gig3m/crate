@@ -67,8 +67,9 @@ impl Crate {
     /// Shared by the track cursor and Tab movement between playlist buttons.
     pub(crate) fn reveal_track(&self, rows: &TrackRows, next: Option<usize>) -> usize {
         let scroll = &self.page_scroll;
-        // Children of the album scroll: header, actions, body (table + aside).
-        let Some(body) = scroll.bounds_for_item(2) else { return next.unwrap_or(0) };
+        // A mix includes actions in its header. Albums have a separate action bar.
+        let body_index = if matches!(self.view, View::Mix { .. }) { 1 } else { 2 };
+        let Some(body) = scroll.bounds_for_item(body_index) else { return next.unwrap_or(0) };
         let view = scroll.bounds();
         let mut off = scroll.offset();
         let (index, y) = track_cursor(rows, next, (body.top() - view.top()).into(), off.y.into(), view.size.height.into());

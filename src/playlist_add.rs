@@ -3,6 +3,8 @@
 //! smart playlist" for the library's current filters. A new playlist is
 //! named in a small bar at the bottom of the library.
 
+use std::{cell::Cell, collections::HashMap, rc::Rc};
+
 use gpui::{Context, Entity, FontWeight, Window, div, prelude::*, px, rgb};
 use gpui_component::{
     Sizable,
@@ -15,8 +17,56 @@ use crate::{Crate, theme::Theme};
 
 /// State shared by a virtual track's tab stop and its playlist dropdown.
 pub(crate) struct TrackMenu {
+    key: String,
     pub(crate) focus: gpui::FocusHandle,
-    pub(crate) open: std::cell::Cell<bool>,
+    open: Cell<bool>,
+}
+
+/// Each track keeps a Tab stop even when its full controls are offscreen.
+/// A focused button or an open menu must keep its handlers until dismissal.
+#[derive(Clone, Default)]
+pub(crate) struct TrackMenus {
+    pub(crate) items: Rc<[Rc<TrackMenu>]>,
+    focused: Option<usize>,
+}
+
+impl TrackMenus {
+    pub(crate) fn for_page(
+        key: String, tracks: &[crate::plex::Track], root: &gpui::FocusHandle, window: &mut Window, cx: &mut Context<Crate>, reveal: impl FnOnce(usize),
+    ) -> Self {
+        let state = window.use_keyed_state(gpui::SharedString::from(key), cx, |_, _| Self::default());
+        state.update(cx, |menus, cx| {
+            // Keep each occurrence's focus and popup across refills, queue
+            // edits and local rescans. Only index the old rows on a change.
+            if menus.items.iter().map(|m| &m.key).ne(tracks.iter().map(|t| &t.rating_key)) {
+                let mut previous: HashMap<&str, Vec<_>> = HashMap::new();
+                for menu in menus.items.iter().rev() {
+                    previous.entry(&menu.key).or_default().push(menu);
+                }
+                let items = tracks.iter().map(|tr| {
+                    previous.get_mut(tr.rating_key.as_str()).and_then(Vec::pop).cloned().unwrap_or_else(|| {
+                        Rc::new(TrackMenu { key: tr.rating_key.clone(), focus: cx.focus_handle().tab_stop(true), open: Cell::new(false) })
+                    })
+                }).collect();
+                if previous.into_values().flatten().any(|m| m.focus.is_focused(window) || m.open.get()) {
+                    window.focus(root, cx);
+                }
+                menus.items = items;
+            }
+            let focused = menus.items.iter().position(|menu| menu.focus.is_focused(window));
+            // Reveal only on focus changes, so manual scrolling still works.
+            if focused != menus.focused && let Some(i) = focused {
+                reveal(i);
+            }
+            menus.focused = focused;
+            menus.clone()
+        })
+    }
+
+    pub(crate) fn placeholder(&self, index: usize, visible: bool) -> Option<gpui::Div> {
+        let menu = &self.items[index];
+        (!visible && self.focused != Some(index) && !menu.open.get()).then(|| div().absolute().track_focus(&menu.focus))
+    }
 }
 
 pub(crate) enum NameFor {
@@ -220,7 +270,7 @@ impl Crate {
     }
 
     pub(crate) fn track_menu_icon(
-        &self, id: gpui::ElementId, keys: Vec<String>, name: String, color: u32, state: Option<&std::rc::Rc<TrackMenu>>, cx: &mut Context<Self>,
+        &self, id: gpui::ElementId, keys: Vec<String>, name: String, color: u32, state: Option<&Rc<TrackMenu>>, cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let wrapper = gpui::ElementId::Name(format!("{id}-wrap").into());
         let button = Button::new(id)
@@ -237,10 +287,10 @@ impl Crate {
     }
 
     fn playlist_menu_with(
-        &self, button: Button, keys: Vec<String>, name: String, state: Option<&std::rc::Rc<TrackMenu>>, cx: &mut Context<Self>,
+        &self, button: Button, keys: Vec<String>, name: String, state: Option<&Rc<TrackMenu>>, cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let this = cx.entity().downgrade();
-        let keys = std::rc::Rc::new(keys);
+        let keys = Rc::new(keys);
         let dropdown = button.dropdown_menu(move |mut menu, _, cx| {
             let (t2, k2, n2) = (this.clone(), keys.clone(), name.clone());
             menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {

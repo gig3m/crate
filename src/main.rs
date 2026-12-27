@@ -70,7 +70,7 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Entity, Image, SharedString,
+    App, Context, Entity, Focusable, Image, SharedString,
     Window, div, prelude::*, px, rgb, uniform_list,
     UniformListScrollHandle,
 };
@@ -120,7 +120,6 @@ struct Crate {
     /// A playlist create/add is in flight (one at a time).
     playlist_busy: bool,
     playlist_scroll: UniformListScrollHandle,
-    mix_scroll: gpui::ListState,
     /// The AutoEQ profile in use (headphone, gains), the open picker, and
     /// the fetched index.
     eq_autoeq: Option<(String, [f32; 10])>,
@@ -392,9 +391,6 @@ impl Crate {
             naming: None,
             playlist_busy: false,
             playlist_scroll: UniformListScrollHandle::new(),
-            // GPUI clamps wheel deltas to measured content. Measure nearby
-            // rows on each side for fast scrolling, including after resize.
-            mix_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, px(520.0)),
             viz: std::rc::Rc::new(std::cell::RefCell::new(viz::Viz::load())),
             viz_layer: None,
             eq_autoeq: saved_autoeq,
@@ -799,7 +795,7 @@ impl Crate {
                 self.album_view(*ix, tracks.as_deref(), t, window, cx)
             }
             View::Playlist { key, title, detail } => self.playlist_view(key, title, detail.as_deref(), t, cx),
-            View::Mix { id } => self.mix_view(id, cx),
+            View::Mix { id } => self.mix_view(id, window, cx),
         };
         let naming = if matches!(self.view, View::Library) { None } else { self.naming_bar(t, cx) };
         div()
@@ -861,8 +857,11 @@ impl Render for Crate {
         // Keep the navigation and scroll handles alive behind Now Playing.
         let full_player = self.overlay_shown();
         // A focused button or menu in the outgoing page disappears from
-        // GPUI's dispatch tree. Keep app shortcuts reachable after the swap.
-        if full_player && !self.ui.full_player_visible && !self.ui.palette {
+        // GPUI's dispatch tree. Keep app shortcuts reachable after either
+        // swap, unless an action already focused a palette or name input.
+        if full_player != self.ui.full_player_visible && !self.ui.palette
+            && (full_player || self.naming.as_ref().is_none_or(|n| !n.input.focus_handle(cx).is_focused(window)))
+        {
             window.focus(&self.focus, cx);
         }
         self.ui.full_player_visible = full_player;

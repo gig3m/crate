@@ -43,7 +43,7 @@ fn main() -> anyhow::Result<()> {
     let items = queue
         .into_iter()
         .enumerate()
-        .map(|(i, src)| crate_audio::audio::Item { src, gain: 1.0, fade_ms: if i > 0 { fade_ms } else { 0 } })
+        .map(|(i, src)| crate_audio::audio::Item { fade_ms: if i > 0 { fade_ms } else { 0 }, ..src.into() })
         .collect();
     let engine = Engine::play(items, target)?;
     // Test aid: CRATE_EQ="g31,g62,...,g16k" (dB) runs the ten-band EQ.

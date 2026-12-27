@@ -1,10 +1,8 @@
 //! Album page from the design canvas (Album.dc.html).
 
-use std::{cell::Cell, rc::Rc};
-
 use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
-use crate::{Crate, PAD_X, View, fmt_ms, icons, playlist_add::TrackMenu, plex::Track, shell::MONO, theme::{Theme, mix}};
+use crate::{Crate, PAD_X, View, fmt_ms, icons, playlist_add::TrackMenus, plex::Track, shell::MONO, theme::{Theme, mix}};
 
 /// Clickable stars: `on_rate(n)` with n in 1..=5.
 pub(crate) fn rate_stars(
@@ -137,14 +135,11 @@ impl Crate {
         .detach();
     }
 
-    /// Fresh Plex listings include ratings. For local, Jellyfin and kept
-    /// tracks, Up Next can only get saved ratings from the album stats.
+    /// Fresh Plex listings include ratings. Restored queues, local,
+    /// Jellyfin and kept tracks need album stats for Up Next.
     pub(crate) fn request_queue_stats(&mut self, cx: &mut Context<Self>) {
-        if let Some(now) = &self.playback.now
-            && let Some(tr) = now.tracks.get(now.idx)
-            && (crate::providers::external(&tr.album_key) || self.offline.kept_parts.contains(&tr.part_key))
-        {
-            self.request_album_detail(tr.album_key.clone(), cx);
+        if let Some(album) = self.playback.now.as_ref().and_then(|now| now.stats_album(&self.offline.kept_parts)) {
+            self.request_album_detail(album.to_owned(), cx);
         }
     }
 
@@ -422,27 +417,13 @@ impl Crate {
             .child(div().w(px(64.0)).flex().justify_end().child("TIME"));
         let rows = tracks.filter(|v| !v.is_empty()).map(|v| {
             let layout = TrackRows::new(v, self.ui.track_heights);
-            // Keep tab order across the whole album. The same handle belongs
-            // to a lightweight stop offscreen and the real playlist button
-            // onscreen. Reveal a newly focused button only once so manual
-            // scrolling is still possible while the button has focus.
-            let key = gpui::SharedString::from(format!("track-tabs-{ix}-{}", v.len()));
-            let tabs = window.use_keyed_state(key, cx, |_, cx| {
-                let menus: Rc<[_]> = v.iter().map(|_| {
-                    Rc::new(TrackMenu { focus: cx.focus_handle().tab_stop(true), open: Cell::new(false) })
-                }).collect();
-                (menus, Cell::new(None))
-            });
-            let (menus, previous) = tabs.read(cx);
-            let focused = menus.iter().position(|menu| menu.focus.is_focused(window));
-            if previous.replace(focused) != focused && let Some(i) = focused {
+            let menus = TrackMenus::for_page(format!("album-tabs-{}", album.rating_key), v, &self.focus, window, cx, |i| {
                 self.reveal_track(&layout, Some(i));
-            }
-            let menus = menus.clone();
+            });
             crate::pages::visible_rows(layout.height(), cx.processor(move |this, clip, _, cx| {
                 let range = layout.visible(clip);
                 let y = layout.offsets[range.start];
-                (y, this.album_rows(ix, &layout, range, &menus, focused, cx))
+                (y, this.album_rows(ix, &layout, range, &menus, cx))
             }))
         });
         // The track list failed to load: say so, with Retry, instead of an
@@ -607,8 +588,7 @@ impl Crate {
         ix: usize,
         layout: &TrackRows,
         range: std::ops::Range<usize>,
-        menus: &[Rc<TrackMenu>],
-        focused: Option<usize>,
+        menus: &TrackMenus,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(album) = self.album(ix) else { return div().into_any_element() };
@@ -620,12 +600,10 @@ impl Crate {
         let detail = self.album_detail.get(&album.rating_key).and_then(Option::as_ref);
         let playing_here = self.playback.now.as_ref().filter(|n| n.context_key.as_deref() == Some(album.rating_key.as_str())).map(|n| n.idx);
         let mut rows = div().w_full().flex().flex_col();
-        for (i, menu) in menus.iter().enumerate() {
+        for (i, menu) in menus.items.iter().enumerate() {
             let visible = range.contains(&i);
-            // Keep an active dropdown and its key bindings mounted, even if
-            // the user scrolls its button out of view while the menu is open.
-            if !visible && focused != Some(i) && !menu.open.get() {
-                rows = rows.child(div().absolute().track_focus(&menu.focus));
+            if let Some(stop) = menus.placeholder(i, visible) {
+                rows = rows.child(stop);
                 continue;
             }
             let tr = &tracks[i];
@@ -653,7 +631,7 @@ impl Crate {
             let rating = self.rating_of(tr);
             let album = album.clone();
             let row = div()
-                .id(("track", i))
+                .id(&menu.focus)
                 .when(!visible, |d| d.absolute().w_full().top(px(layout.track_top(i) - layout.offsets[range.start])))
                 .h(px(layout.heights.row))
                 .px(px(12.0))
@@ -696,7 +674,7 @@ impl Crate {
                     let k = tr.rating_key.clone();
                     rate_stars(format!("tr-{k}"), rating, 13.0, t.accent, t.line, cx, move |this, n, cx| this.rate_track(k.clone(), rating, n, cx))
                 }))
-                .child(self.track_menu_icon(("tr-pl", i).into(), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, Some(menu), cx))
+                .child(self.track_menu_icon("tr-pl".into(), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, Some(menu), cx))
                 .child(
                     div()
                         .w(px(56.0))
@@ -776,11 +754,18 @@ impl TrackRows {
         Self { offsets, heights }
     }
 
-    fn height(&self) -> f32 {
+    /// Mix tracks have no disc breaks. Their column headings are part of
+    /// the preceding header, outside the scroll child containing these rows.
+    pub(crate) fn mix(count: usize, row: f32) -> Self {
+        let heights = TrackHeights { head: 0.0, row, disc: 0.0 };
+        Self { heights, offsets: (0..=count).map(|i| i as f32 * row).collect() }
+    }
+
+    pub(crate) fn height(&self) -> f32 {
         *self.offsets.last().unwrap()
     }
 
-    fn visible(&self, clip: std::ops::Range<f32>) -> std::ops::Range<usize> {
+    pub(crate) fn visible(&self, clip: std::ops::Range<f32>) -> std::ops::Range<usize> {
         let start = self.offsets[1..].partition_point(|&end| end <= clip.start);
         let end = self.offsets[..self.offsets.len() - 1].partition_point(|&start| start < clip.end);
         start..end
@@ -804,6 +789,17 @@ impl TrackRows {
 #[cfg(test)]
 mod track_tests {
     use super::{Track, TrackHeights, TrackRows};
+
+    #[test]
+    fn mix_rows_keep_the_same_positions_across_refills() {
+        for count in [25, 50] {
+            let rows = TrackRows::mix(count, 52.0);
+            assert_eq!(rows.height(), count as f32 * 52.0);
+            assert_eq!(rows.visible(988.0..1299.0), 19..25);
+            assert_eq!(rows.track_top(24), 1248.0);
+            assert_eq!(rows.first_track_at(989.0), 20);
+        }
+    }
 
     #[test]
     fn visible_slice_keeps_disc_headings_and_partial_tracks() {

@@ -136,6 +136,11 @@ impl Now {
         &remaining[..remaining.len().min(1 + UP_NEXT)]
     }
 
+    pub(crate) fn stats_album(&self, kept_parts: &HashSet<String>) -> Option<&str> {
+        let tr = self.tracks.get(self.idx)?;
+        (!tr.from_plex_listing || kept_parts.contains(&tr.part_key)).then_some(tr.album_key.as_str())
+    }
+
     /// A queue brought back from the last session: paused, no engine yet.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restored(
@@ -998,6 +1003,23 @@ mod tests {
         let repeat = now.reserve_gains(&mut retry);
         // Even if this retry fails, it must not start a retry loop.
         assert!(now.finish_gains(repeat, &known).is_empty());
+    }
+
+    #[test]
+    fn saved_plex_ratings_need_refresh_but_fresh_listings_do_not() {
+        let tracks = vec![Track {
+            rating_key: "1".into(), album_key: "2".into(), part_key: "file".into(), rating: Some(8.),
+            from_plex_listing: true, ..Default::default()
+        }];
+        let fresh = Now::new(String::new(), None, tracks, 0, vec![0], 1);
+        let disk = serde_json::to_vec(&fresh.tracks).unwrap();
+        let saved = Now::restored(String::new(), None, serde_json::from_slice(&disk).unwrap(), 0, 0, None, vec![0], 1);
+        // The restored mix page keeps a copy even after another queue plays.
+        let replay = Now::new(String::new(), Some("mix:builder:test".into()), saved.tracks.clone(), 0, vec![0], 2);
+        assert_eq!(replay.stats_album(&HashSet::new()), Some("2"));
+        assert_eq!(fresh.stats_album(&HashSet::new()), None);
+        assert_eq!(fresh.stats_album(&HashSet::from(["file".into()])), Some("2"));
+        assert_eq!(saved.stats_album(&HashSet::new()), Some("2"));
     }
 
     #[test]

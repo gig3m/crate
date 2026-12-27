@@ -201,11 +201,14 @@ impl Source {
     fn open_as(&self, stop: Arc<AtomicBool>, prefetch: bool) -> anyhow::Result<Box<dyn MediaSource>> {
         // Playback reaching a track whose prefetch hasn't finished: stop
         // that one rather than downloading (or transcoding) it twice.
-        if !prefetch
-            && let Source::Http { cache, .. } = self
-            && let Some(flag) = INFLIGHT.lock().unwrap().remove(cache)
-        {
-            flag.store(true, Ordering::Release);
+        if !prefetch && let Source::Http { cache, .. } = self {
+            let mut inflight = INFLIGHT.lock().unwrap();
+            // A stopped decoder retrying with a fallback must not cancel
+            // a newer engine's prefetch for the same track.
+            anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
+            if let Some(flag) = inflight.remove(cache) {
+                flag.store(true, Ordering::Release);
+            }
         }
         anyhow::ensure!(!stop.load(Ordering::Acquire), "stopped");
         // A complete cached copy, opened once: a prune that removes it after

@@ -89,6 +89,7 @@ impl KeptAlbum {
                 disc: k.disc,
                 playlist_item: 0,
                 rating: None,
+                from_plex_listing: false,
             })
             .collect()
     }
@@ -241,6 +242,10 @@ impl Offline {
     }
 
     fn reindex(&mut self) {
+        self.reindex_in(&dir());
+    }
+
+    fn reindex_in(&mut self, root: &std::path::Path) {
         self.total_bytes = self.index.albums.iter().map(|a| a.bytes).sum();
         self.has_checkable = self.index.albums.iter().any(KeptAlbum::can_check);
         self.kept_parts = self.index.albums.iter().flat_map(|a| a.tracks.iter().flat_map(|t| std::iter::once(t.part_key.clone()).chain(t.prev_part.clone()))).collect();
@@ -252,17 +257,24 @@ impl Offline {
             if let Some(name) = filename(&part)
                 && (receipt.damaged || !retired.contains_key(&name))
             {
-                retired.insert(name, receipt);
+                retired.insert(name, (part, receipt));
             }
         }
         if !retired.is_empty() {
+            let mut claimed = HashSet::new();
             for key in &self.kept_parts {
-                // An existing receipt can record a newer successful repair.
-                if !self.index.receipts.contains_key(key)
-                    && let Some(name) = filename(key)
-                    && let Some(receipt) = retired.get(&name)
-                {
-                    self.index.receipts.insert(key.clone(), receipt.clone());
+                if let Some(name) = filename(key) && let Some((_, receipt)) = retired.get(&name) {
+                    claimed.insert(name);
+                    // An existing receipt can record a newer successful repair.
+                    self.index.receipts.entry(key.clone()).or_insert_with(|| receipt.clone());
+                }
+            }
+            // The index is saved before unlinking. Keep the receipt across
+            // failed saves, deferred deletion and restarts until the file
+            // is known to be gone. This never makes the part playable.
+            for (name, (part, receipt)) in retired {
+                if !claimed.contains(&name) && !matches!(root.join(name).try_exists(), Ok(false)) {
+                    self.index.receipts.insert(part, receipt);
                 }
             }
         }
@@ -893,6 +905,39 @@ mod tests {
         assert_eq!(state.index.albums.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["a", "c", "b"]);
         assert_eq!(state.kept_parts.len(), 3);
         assert!(state.index.albums[0].complete);
+    }
+
+    #[test]
+    fn a_leftover_download_is_not_treated_as_unchecked_after_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = kept();
+        let old = index.albums[0].tracks[0].part_key.clone();
+        let path = dir.path().join(filename(&old).unwrap());
+        std::fs::write(&path, b"corrupted").unwrap();
+        assert!(usable(&path, None));
+        index.receipts.insert(old.clone(), Receipt { bytes: 9, sha256: "original".into(), damaged: true });
+        let mut offline = Offline::from_index(index);
+        let mut album = offline.index.albums.pop().unwrap();
+        // Saving can fail or deletion can wait for the decoder. In both
+        // cases a retry may see the same bytes under a different URL.
+        offline.reindex_in(dir.path());
+        assert!(offline.kept_parts.is_empty());
+        let saved = serde_json::to_vec(&offline.index).unwrap();
+        for reload in [false, true] {
+            if reload {
+                offline.index = serde_json::from_slice(&saved).unwrap();
+                offline.reindex_in(dir.path());
+            }
+            let part = if reload { "/library/parts/1/new.flac" } else { &old };
+            album.tracks[0].part_key = part.to_owned();
+            offline.index.albums.push(album.clone());
+            offline.reindex_in(dir.path());
+            assert!(!usable(&path, offline.index.receipts.get(part)));
+            offline.index.albums.clear();
+        }
+        std::fs::remove_file(path).unwrap();
+        offline.reindex_in(dir.path());
+        assert!(offline.index.receipts.is_empty());
     }
 
     #[test]

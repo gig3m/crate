@@ -72,11 +72,12 @@ fn wav(dir: &std::path::Path, value: i16) -> Item {
     Source::File(path).into()
 }
 
-fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
+fn decode(fail_output: bool, offset: u64, change_preferred: impl FnOnce(&std::path::Path)) -> (Vec<f32>, Vec<Event>) {
     pw::init();
     let dir = tempfile::tempdir().unwrap();
     let first = wav(dir.path(), 8192);
-    let next = wav(dir.path(), -8192);
+    let mut next = wav(dir.path(), -8192);
+    next.fallback = Some(Box::new(wav(dir.path(), 4096).src));
     let queue = Arc::new(Mutex::new(Queue { items: [first].into(), ..Default::default() }));
     let stats = Arc::new(Stats::default());
     let (ev, events) = mpsc::channel();
@@ -86,6 +87,7 @@ fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
     let (tx, pending) = mpsc::channel();
     let errors = ev.clone();
     let mut next = Some(next);
+    let mut change = Some(change_preferred);
     let _listener = rx.attach(mainloop.loop_(), move |command| {
         if let Cmd::Configure { ack, .. } = command {
             let _ = tx.send(ack);
@@ -114,6 +116,7 @@ fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
             let mut second = next.take().unwrap();
             second.gain = 0.5;
             assert!(engine.append(vec![Source::File("discarded".into()).into(), second]));
+            change.take().unwrap()(&dir.path().join("-8192.wav"));
             assert!(engine.edit_upcoming(1, 2, |items| { items.pop_front(); }));
             engine.set_upcoming_gains(1, &[1.0]);
             assert!(!engine.replace_upcoming(0, vec![]));
@@ -136,7 +139,7 @@ fn decode(fail_output: bool, offset: u64) -> (Vec<f32>, Vec<Event>) {
 
 #[test]
 fn queue_edits_preserve_gapless_boundary() {
-    let (pcm, events) = decode(false, 0);
+    let (pcm, events) = decode(false, 0, |_| {});
     let boundaries: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -151,11 +154,28 @@ fn queue_edits_preserve_gapless_boundary() {
 }
 
 #[test]
+fn edited_queue_uses_original_when_preferred_copy_disappears() {
+    for directory in [false, true] {
+        let (pcm, events) = decode(false, 0, |path| {
+            std::fs::remove_file(path).unwrap();
+            if directory {
+                std::fs::create_dir(path).unwrap();
+            }
+        });
+        assert!(events.iter().any(|e| matches!(e,
+            Event::TrackStarted { index: 1, label, at_frame: 4800, .. } if label == "4096.wav"
+        )));
+        assert_eq!(pcm.len(), 19200);
+        assert!(pcm[9600..].iter().all(|&s| s == 0.125));
+    }
+}
+
+#[test]
 fn output_loss_cancels_decoder_once_and_retry_can_seek() {
-    let (pcm, events) = decode(true, 50);
+    let (pcm, events) = decode(true, 50, |_| {});
     assert!(pcm.is_empty());
     assert!(matches!(events.as_slice(), [Event::OutputError(_)]));
-    let (pcm, _) = decode(false, 50);
+    let (pcm, _) = decode(false, 50, |_| {});
     assert_eq!(pcm.len(), 14400);
     assert!(pcm[..4800].iter().all(|&s| s == 0.25));
     assert!(pcm[4800..].iter().all(|&s| s == -0.25));

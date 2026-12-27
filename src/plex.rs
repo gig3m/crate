@@ -66,6 +66,10 @@ pub struct Track {
     /// The rating (0–10) Plex sent with the track, when it came from a
     /// listing that carries one (Crate::rating_of has the live value).
     pub rating: Option<f32>,
+    /// A Plex listing carries current ratings, including unrated songs.
+    /// A saved queue or mix must refresh those ratings on playback.
+    #[serde(skip)]
+    pub(crate) from_plex_listing: bool,
 }
 
 #[derive(Deserialize)]
@@ -192,11 +196,15 @@ struct Meta {
 /// userRating as a number, or a number in a string; anything else is no
 /// rating rather than a failed response.
 fn lenient_rating<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
-    Ok(match serde_json::Value::deserialize(d)? {
+    Ok(rating_value(&serde_json::Value::deserialize(d)?))
+}
+
+fn rating_value(value: &serde_json::Value) -> Option<f32> {
+    match value {
         serde_json::Value::Number(n) => n.as_f64().map(|r| r as f32),
         serde_json::Value::String(s) => s.parse().ok(),
         _ => None,
-    })
+    }
 }
 
 impl Meta {
@@ -228,6 +236,7 @@ impl Meta {
             track_no: self.index.unwrap_or(0),
             disc: self.parent_index.unwrap_or(0),
             rating: self.user_rating,
+            from_plex_listing: true,
         })
     }
 }

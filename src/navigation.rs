@@ -125,7 +125,6 @@ impl Crate {
         }
         self.page_scroll = gpui::ScrollHandle::new();
         self.page_list_scroll = UniformListScrollHandle::new();
-        self.mix_scroll.reset(0);
         self.ui.cursor = None;
     }
 

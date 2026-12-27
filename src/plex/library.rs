@@ -604,7 +604,7 @@ impl Client {
             .filter_map(|t| {
                 Some((
                     t["ratingKey"].as_str()?.to_string(),
-                    (t["viewCount"].as_u64().unwrap_or(0), t["userRating"].as_f64().map(|r| r as f32)),
+                    (t["viewCount"].as_u64().unwrap_or(0), super::rating_value(&t["userRating"])),
                 ))
             })
             .collect();
@@ -616,7 +616,7 @@ impl Client {
             studio: m["studio"].as_str().unwrap_or_default().to_string(),
             released: m["originallyAvailableAt"].as_str().unwrap_or_default().to_string(),
             added_at: m["addedAt"].as_i64().unwrap_or(0),
-            rating: m["userRating"].as_f64().map(|r| r as f32),
+            rating: super::rating_value(&m["userRating"]),
             blur,
             stats,
             ..Default::default()
@@ -657,7 +657,7 @@ impl Client {
             plays: m["viewCount"].as_u64().unwrap_or(0),
             last_viewed: m["lastViewedAt"].as_i64().unwrap_or(0),
             added: m["addedAt"].as_i64().unwrap_or(0),
-            rating: m["userRating"].as_f64().map(|r| r as f32),
+            rating: super::rating_value(&m["userRating"]),
             moods: m["Mood"].as_array().map(|a| a.iter().filter_map(|t| t["tag"].as_str().map(String::from)).collect()).unwrap_or_default(),
             loudness: audio.and_then(|a| num(a, "loudness")),
             gain: audio.and_then(|a| num(a, "gain")),
@@ -964,6 +964,30 @@ mod listing_tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn string_ratings_agree_across_listings_and_refreshed_details() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let server = reply_in_groups(listener, &[1, 2, 1, 1], |path| match path {
+            "/library/metadata/1" => (200, r#"{"MediaContainer":{"Metadata":[{"userRating":"6"}]}}"#),
+            "/library/metadata/1/children" => (200, r#"{"MediaContainer":{"Metadata":[
+                {"ratingKey":"2","title":"Song","userRating":"8","Media":[{"Part":[{"key":"a"}]}]}
+            ]}}"#),
+            "/library/metadata/2" => (200, r#"{"MediaContainer":{"Metadata":[{"userRating":"8"}]}}"#),
+            _ => panic!("unexpected request {path}"),
+        });
+        let requests = async {
+            let tracks = client.tracks("1").await.unwrap();
+            assert!(tracks[0].from_plex_listing);
+            assert_eq!(tracks[0].rating, Some(8.0));
+            let album = client.album_detail("1").await.unwrap();
+            assert_eq!(album.stats["2"].1, tracks[0].rating);
+            assert_eq!(album.rating, Some(6.0));
+            assert_eq!(client.track_detail("2", 3).await.unwrap().rating, tracks[0].rating);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(server, requests) }).await.unwrap();
     }
 
     #[tokio::test]

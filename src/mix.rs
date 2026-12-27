@@ -5,7 +5,7 @@
 
 use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
-use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::mix};
+use crate::{Crate, PAD_X, View, album::TrackRows, fmt_ms, icons, playlist_add::{TrackMenu, TrackMenus}, plex::Track, shell::MONO, theme::mix};
 
 /// Where a mix's tracks come from.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -279,24 +279,40 @@ impl Crate {
         self.start_naming(crate::playlist_add::NameFor::Tracks(keys), title, window, cx);
     }
 
-    pub(crate) fn mix_view(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        // The first item contains the variable-height header and controls.
-        // Resize only the tail so radio refills keep the user's scroll anchor.
-        let count = 1 + self.mix_tracks(id).len();
-        let old = self.mix_scroll.item_count();
-        if count != old {
-            let keep = old.min(count);
-            self.mix_scroll.splice(keep..old, count - keep);
-        }
-        let id = id.to_owned();
-        let list = gpui::list(self.mix_scroll.clone(), cx.processor(move |this, item, _, cx| {
-            if item == 0 {
-                this.mix_header(&id, cx)
-            } else {
-                this.mix_row(&id, item - 1, cx)
-            }
-        }));
-        div().id("mix-page").size_full().child(list.size_full().pb(px(40.0))).into_any_element()
+    pub(crate) fn mix_view(&self, id: &str, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let tracks = self.mix_tracks(id);
+        let header = self.mix_header(id, cx);
+        let rows = (!tracks.is_empty()).then(|| {
+            let layout = TrackRows::mix(tracks.len(), window.pixel_snap(px(52.0)).into());
+            let menus = TrackMenus::for_page(format!("mix-tabs-{id}"), tracks, &self.focus, window, cx, |i| {
+                self.reveal_track(&layout, Some(i));
+            });
+            let id = id.to_owned();
+            crate::pages::visible_rows(layout.height(), cx.processor(move |this, clip, _, cx| {
+                let range = layout.visible(clip);
+                let y = range.start as f32 * layout.heights.row;
+                let mut rows = div().w_full().flex().flex_col();
+                for (i, menu) in menus.items.iter().enumerate() {
+                    let visible = range.contains(&i);
+                    if let Some(stop) = menus.placeholder(i, visible) {
+                        rows = rows.child(stop);
+                    } else {
+                        let row = this.mix_row(&id, i, menu, cx);
+                        rows = rows.child(row.when(!visible, |d| d.absolute().top(px(layout.track_top(i) - y))));
+                    }
+                }
+                (y, rows.into_any_element())
+            }))
+        });
+        div()
+            .id("mix-page")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
+            .pb(px(40.0))
+            .child(header)
+            .children(rows)
+            .into_any_element()
     }
 
     fn mix_header(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -462,8 +478,8 @@ impl Crate {
         div().w_full().child(header).child(actions).when(has, |d| d.child(head).pb(px(6.0))).into_any_element()
     }
 
-    fn mix_row(&self, id: &str, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(tr) = self.mix_tracks(id).get(i) else { return div().into_any_element() };
+    fn mix_row(&self, id: &str, i: usize, menu: &std::rc::Rc<TrackMenu>, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(tr) = self.mix_tracks(id).get(i) else { return div() };
         self.request_thumb(&tr.thumb);
         let playing_here = self.playback.now.as_ref().filter(|_| self.playing_mix() == Some(id)).map(|n| n.idx);
         let t = &self.theme;
@@ -472,7 +488,7 @@ impl Crate {
         let played = playing_here.is_some_and(|c| i < c);
         let id = id.to_owned();
         let row = div()
-            .id(("mix-track", i))
+            .id(&menu.focus)
             .h(px(52.0))
             .w_full()
             .px(px(12.0))
@@ -521,9 +537,9 @@ impl Crate {
             .child(div().w(px(220.0)).text_size(px(13.0)).text_color(rgb(t.text2)).flex().child(self.album_link("al", tr, cx)))
             .child(self.track_stars(format!("mix-r-{i}"), tr, t, cx))
             .child(div().w(px(64.0)).flex().justify_end().font_family(MONO).text_size(px(13.0)).text_color(rgb(t.muted)).child(fmt_ms(tr.duration_ms)))
-            .child(div().w(px(28.0)).flex().justify_center().child(self.playlist_menu_icon(("mix-add", i), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, cx)))
+            .child(div().w(px(28.0)).flex().justify_center().child(self.track_menu_icon("mix-add".into(), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, Some(menu), cx)))
             .on_click(cx.listener(move |this, _, _, cx| this.play_mix_from(&id, i, cx)));
-        div().w_full().px(px(PAD_X)).child(row).into_any_element()
+        div().w_full().px(px(PAD_X)).child(row)
     }
 }
 

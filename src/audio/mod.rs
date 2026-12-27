@@ -40,6 +40,8 @@ pub use source::Source;
 #[derive(Clone, Debug)]
 pub struct Item {
     pub src: Source,
+    /// Original source if a preferred local copy disappears before open.
+    pub fallback: Option<Box<Source>>,
     pub gain: f32,
     /// Crossfade from the previous track into this one, in ms (0 = gapless).
     /// Only applied when both run at the same sample rate.
@@ -48,7 +50,7 @@ pub struct Item {
 
 impl From<Source> for Item {
     fn from(src: Source) -> Self {
-        Item { src, gain: 1.0, fade_ms: 0 }
+        Item { src, fallback: None, gain: 1.0, fade_ms: 0 }
     }
 }
 
@@ -577,7 +579,8 @@ fn decoder_thread(
                 }
             }
         };
-        let (src, gain) = (item.src, item.gain);
+        let Item { mut src, mut fallback, gain, .. } = item;
+        let claimed_file = matches!(src, Source::File(_));
         // A track that fails after it was opened (a decoder it can't make, a
         // network drop mid-stream, too many corrupt frames): skip it and carry
         // on with the queue, unless it's the first track and nothing has played
@@ -623,8 +626,23 @@ fn decoder_thread(
         }
         // A gain that isn't a sane finite factor is ignored rather than trusted.
         let gain = if gain.is_finite() && gain > 0.0 && gain <= 4.0 { gain } else { 1.0 };
-        let open = || -> anyhow::Result<_> {
-            let raw = src.open(stats.stop.clone())?;
+        let mut open = || -> anyhow::Result<_> {
+            // Recheck the preferred copy after the decoder claims it. A
+            // directory may open successfully and a pipe may block forever.
+            let raw = if let Some(original) = fallback.take() {
+                if matches!(&src, Source::File(path) if path.is_file())
+                    && let Ok(file) = src.open(stats.stop.clone())
+                {
+                    fallback = Some(original);
+                    file
+                } else {
+                    // Probe, seek, cache and report the source actually used.
+                    src = *original;
+                    src.open(stats.stop.clone())?
+                }
+            } else {
+                src.open(stats.stop.clone())?
+            };
             // MP4: watch for the edit list (gapless AAC; see mp4gap).
             let is_mp4 = src.ext().is_some_and(|e| matches!(e.as_str(), "m4a" | "mp4" | "m4b"));
             let (media, edits): (Box<dyn symphonia::core::io::MediaSource>, _) = if is_mp4 {
@@ -674,7 +692,7 @@ fn decoder_thread(
         };
         // The open handle survives unlink. A failed attempt keeps the
         // claim through the retry, up to the next claim or engine close.
-        if matches!(src, Source::File(_)) {
+        if claimed_file {
             queue.lock().unwrap().opening_file = false;
         }
         let Some(CodecParameters::Audio(params)) = &track.codec_params else {

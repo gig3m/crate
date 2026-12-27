@@ -50,6 +50,22 @@ const CUT: &str = "200 OK\r\nContent-Length: 6\r\nETag: \"one\"\r\n\r\nabc";
 const FULL: &str = "200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
 
 #[test]
+fn stopped_fallback_leaves_another_engines_prefetch_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, server) = fixture(dir.path(), vec![]);
+    let cache = src.cache_path().unwrap();
+    std::fs::write(cache, b"cached").unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    INFLIGHT.lock().unwrap().insert(cache.to_owned(), flag.clone());
+    assert!(src.open(Arc::new(AtomicBool::new(true))).is_err());
+    assert!(!flag.load(Ordering::Acquire));
+    // A live decoder should still take over the same cache entry.
+    assert_eq!(read(&src).unwrap(), b"cached");
+    assert!(flag.load(Ordering::Acquire));
+    assert!(server.join().unwrap().is_empty());
+}
+
+#[test]
 fn dropped_stream_resumes_exactly_once_then_plays_offline() {
     let dir = tempfile::tempdir().unwrap();
     let (src, server) = fixture(
