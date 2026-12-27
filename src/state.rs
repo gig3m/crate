@@ -75,6 +75,8 @@ pub(crate) struct UiState {
     pub(crate) refocus: bool,
     /// Width of the main content column, set each render.
     pub(crate) content_w: f32,
+    /// Snapped dimensions used by the last album layout, also for keyboard navigation.
+    pub(crate) track_heights: crate::album::TrackHeights,
     /// Window size, for layouts that scale with it (Now Playing's cover).
     pub(crate) view_size: (f32, f32),
     /// Now Playing shows lyrics when the track has them (saved).
@@ -104,6 +106,7 @@ impl UiState {
     pub(crate) fn new() -> Self {
         Self {
             content_w: 1000.0,
+            track_heights: crate::album::TrackHeights::new(|h| h),
             view_size: (1280.0, 800.0),
             np_lyrics: theme::saved_lyrics(),
             np_had_lyrics: std::cell::Cell::new(false),

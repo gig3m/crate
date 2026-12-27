@@ -1,8 +1,10 @@
 //! Album page from the design canvas (Album.dc.html).
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{Context, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px, rgb};
 
-use crate::{Crate, PAD_X, View, fmt_ms, icons, plex::Track, shell::MONO, theme::{Theme, mix}};
+use crate::{Crate, PAD_X, View, fmt_ms, icons, playlist_add::TrackMenu, plex::Track, shell::MONO, theme::{Theme, mix}};
 
 /// Clickable stars: `on_rate(n)` with n in 1..=5.
 pub(crate) fn rate_stars(
@@ -181,10 +183,9 @@ impl Crate {
         }
     }
 
-    pub(crate) fn album_view(&self, ix: usize, tracks: Option<&[Track]>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn album_view(&self, ix: usize, tracks: Option<&[Track]>, t: &Theme, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(album) = self.album(ix).cloned() else { return div().into_any_element() };
         let detail = self.album_detail.get(&album.rating_key).and_then(Option::as_ref);
-        let playing_here = self.playback.now.as_ref().filter(|n| n.context_key.as_deref() == Some(album.rating_key.as_str())).map(|n| n.idx);
 
         // Header: an ambient field from the cover's UltraBlur colors.
         let field = detail
@@ -400,8 +401,9 @@ impl Crate {
                 rate_stars(format!("ar-{k}"), shown, 18.0, t.accent, t.line, cx, move |this, n, cx| this.rate_album(k.clone(), n, cx))
             }));
 
-        // Track table. keys.rs (TRACK_HEAD_H/TRACK_ROW_H) mirrors this geometry.
+        // Track table. Keyboard navigation counts the column heading separately.
         let head = div()
+            .h(px(self.ui.track_heights.head))
             .flex()
             .gap(px(12.0))
             .px(px(12.0))
@@ -418,110 +420,31 @@ impl Crate {
             .child(div().w(px(24.0)))
             .child(div().w(px(56.0)).flex().justify_end().child("PLAYS"))
             .child(div().w(px(64.0)).flex().justify_end().child("TIME"));
-        // Multi-disc albums get a header per disc.
-        let headers = tracks.map(disc_headers).unwrap_or_default();
-        let rows: Vec<gpui::AnyElement> = tracks
-            .map(|v| {
-                v.iter()
-                    .enumerate()
-                    .flat_map(|(i, tr)| {
-                        let header = headers.get(i).copied().unwrap_or(false).then(|| {
-                            // Fixed height: keys.rs mirrors it (DISC_HEAD_H).
-                            div()
-                                .h(px(crate::keys::DISC_HEAD_H))
-                                .flex()
-                                .items_end()
-                                .pb(px(6.0))
-                                .px(px(12.0))
-                                .font_family(MONO)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(11.0))
-                                .text_color(rgb(t.text2))
-                                .child(format!("DISC {}", tr.disc.max(1)))
-                                .into_any_element()
-                        });
-                        let num = if tr.track_no > 0 { tr.track_no as usize } else { i + 1 };
-                        // The track's own artist, only where it isn't the album's.
-                        let own_artist = (!tr.artist.is_empty() && tr.artist != album.artist).then(|| self.artist_link("ar", tr, cx));
-                        let playing = playing_here == Some(i);
-                        let at_cursor = self.ui.cursor == Some(i);
-                        let plays = detail.as_ref().and_then(|d| d.stats.get(&tr.rating_key)).map(|s| s.0).unwrap_or(0);
-                        let rating = self.rating_of(tr);
-                        let album = album.clone();
-                        let row = div()
-                            .id(("track", i))
-                            .h(px(52.0))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .when(playing || at_cursor, |d| d.bg(rgb(t.raised)))
-                            .border_1()
-                            .border_color(if at_cursor { rgb(t.text2).into() } else { gpui::transparent_black() })
-                            .hover(|d| d.bg(rgb(t.raised)))
-                            .child(
-                                div()
-                                    .w(px(40.0))
-                                    .font_family(MONO)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(if playing { t.accent } else { t.muted }))
-                                    .child(if playing { Self::now_marker(t.accent).into_any_element() } else { div().child(num.to_string()).into_any_element() }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(if playing { t.accent } else { t.text }))
-                                            .truncate()
-                                            .child(tr.title.clone()),
-                                    )
-                                    .children(own_artist.map(|a| div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child(a))),
-                            )
-                            .child(div().w(px(110.0)).child({
-                                let k = tr.rating_key.clone();
-                                rate_stars(format!("tr-{k}"), rating, 13.0, t.accent, t.line, cx, move |this, n, cx| this.rate_track(k.clone(), rating, n, cx))
-                            }))
-                            .child(self.playlist_menu_icon(("tr-pl", i), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, cx))
-                            .child(
-                                div()
-                                    .w(px(56.0))
-                                    .flex()
-                                    .justify_end()
-                                    .font_family(MONO)
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(t.muted))
-                                    .child(plays.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(64.0))
-                                    .flex()
-                                    .justify_end()
-                                    .font_family(MONO)
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(t.text2))
-                                    .child(fmt_ms(tr.duration_ms)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(tr) = this.album_tracks() {
-                                    this.play_tracks(album.clone(), tr.to_vec(), i, cx);
-                                }
-                            }));
-                        header.into_iter().chain(std::iter::once(row.into_any_element()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows = tracks.filter(|v| !v.is_empty()).map(|v| {
+            let layout = TrackRows::new(v, self.ui.track_heights);
+            // Keep tab order across the whole album. The same handle belongs
+            // to a lightweight stop offscreen and the real playlist button
+            // onscreen. Reveal a newly focused button only once so manual
+            // scrolling is still possible while the button has focus.
+            let key = gpui::SharedString::from(format!("track-tabs-{ix}-{}", v.len()));
+            let tabs = window.use_keyed_state(key, cx, |_, cx| {
+                let menus: Rc<[_]> = v.iter().map(|_| {
+                    Rc::new(TrackMenu { focus: cx.focus_handle().tab_stop(true), open: Cell::new(false) })
+                }).collect();
+                (menus, Cell::new(None))
+            });
+            let (menus, previous) = tabs.read(cx);
+            let focused = menus.iter().position(|menu| menu.focus.is_focused(window));
+            if previous.replace(focused) != focused && let Some(i) = focused {
+                self.reveal_track(&layout, Some(i));
+            }
+            let menus = menus.clone();
+            crate::pages::visible_rows(layout.height(), cx.processor(move |this, clip, _, cx| {
+                let range = layout.visible(clip);
+                let y = layout.offsets[range.start];
+                (y, this.album_rows(ix, &layout, range, &menus, focused, cx))
+            }))
+        });
         // The track list failed to load: say so, with Retry, instead of an
         // empty table.
         let failed = (tracks.is_none()).then(|| self.album_error.get(&album.rating_key).cloned()).flatten();
@@ -678,6 +601,131 @@ impl Crate {
             .child(div().px(px(PAD_X)).pb(px(40.0)).flex().gap(px(36.0)).child(table).children(aside))
             .into_any_element()
     }
+
+    fn album_rows(
+        &self,
+        ix: usize,
+        layout: &TrackRows,
+        range: std::ops::Range<usize>,
+        menus: &[Rc<TrackMenu>],
+        focused: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(album) = self.album(ix) else { return div().into_any_element() };
+        let View::Album { ix: current, tracks: Some(tracks) } = &self.view else { return div().into_any_element() };
+        if *current != ix || tracks.len() + 1 != layout.offsets.len() {
+            return div().into_any_element();
+        }
+        let t = &self.theme;
+        let detail = self.album_detail.get(&album.rating_key).and_then(Option::as_ref);
+        let playing_here = self.playback.now.as_ref().filter(|n| n.context_key.as_deref() == Some(album.rating_key.as_str())).map(|n| n.idx);
+        let mut rows = div().w_full().flex().flex_col();
+        for (i, menu) in menus.iter().enumerate() {
+            let visible = range.contains(&i);
+            // Keep an active dropdown and its key bindings mounted, even if
+            // the user scrolls its button out of view while the menu is open.
+            if !visible && focused != Some(i) && !menu.open.get() {
+                rows = rows.child(div().absolute().track_focus(&menu.focus));
+                continue;
+            }
+            let tr = &tracks[i];
+            if visible && layout.has_header(i) {
+                rows = rows.child(
+                    div()
+                        .h(px(layout.heights.disc))
+                        .flex()
+                        .items_end()
+                        .pb(px(6.0))
+                        .px(px(12.0))
+                        .font_family(MONO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.0))
+                        .text_color(rgb(t.text2))
+                        .child(format!("DISC {}", tr.disc.max(1))),
+                );
+            }
+            let num = if tr.track_no > 0 { tr.track_no as usize } else { i + 1 };
+            // The track's own artist, only where it isn't the album's.
+            let own_artist = (!tr.artist.is_empty() && tr.artist != album.artist).then(|| self.artist_link("ar", tr, cx));
+            let playing = playing_here == Some(i);
+            let at_cursor = self.ui.cursor == Some(i);
+            let plays = detail.as_ref().and_then(|d| d.stats.get(&tr.rating_key)).map(|s| s.0).unwrap_or(0);
+            let rating = self.rating_of(tr);
+            let album = album.clone();
+            let row = div()
+                .id(("track", i))
+                .when(!visible, |d| d.absolute().w_full().top(px(layout.track_top(i) - layout.offsets[range.start])))
+                .h(px(layout.heights.row))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .when(playing || at_cursor, |d| d.bg(rgb(t.raised)))
+                .border_1()
+                .border_color(if at_cursor { rgb(t.text2).into() } else { gpui::transparent_black() })
+                .hover(|d| d.bg(rgb(t.raised)))
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .font_family(MONO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(13.0))
+                        .text_color(rgb(if playing { t.accent } else { t.muted }))
+                        .child(if playing { Self::now_marker(t.accent).into_any_element() } else { div().child(num.to_string()).into_any_element() }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if playing { t.accent } else { t.text }))
+                                .truncate()
+                                .child(tr.title.clone()),
+                        )
+                        .children(own_artist.map(|a| div().text_size(px(12.0)).text_color(rgb(t.muted)).flex().child(a))),
+                )
+                .child(div().w(px(110.0)).child({
+                    let k = tr.rating_key.clone();
+                    rate_stars(format!("tr-{k}"), rating, 13.0, t.accent, t.line, cx, move |this, n, cx| this.rate_track(k.clone(), rating, n, cx))
+                }))
+                .child(self.track_menu_icon(("tr-pl", i).into(), vec![tr.rating_key.clone()], tr.title.clone(), t.muted, Some(menu), cx))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .flex()
+                        .justify_end()
+                        .font_family(MONO)
+                        .text_size(px(12.0))
+                        .text_color(rgb(t.muted))
+                        .child(plays.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex()
+                        .justify_end()
+                        .font_family(MONO)
+                        .text_size(px(12.0))
+                        .text_color(rgb(t.text2))
+                        .child(fmt_ms(tr.duration_ms)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(tr) = this.album_tracks() {
+                        this.play_tracks(album.clone(), tr.to_vec(), i, cx);
+                    }
+                }));
+            rows = rows.child(row);
+        }
+        rows.into_any_element()
+    }
 }
 
 /// Words that mark a release variant rather than a different record
@@ -692,14 +740,87 @@ const AMBIGUOUS: [&str; 6] = ["clean", "special", "mono", "stereo", "explicit", 
 /// Words allowed alongside them in a " - " / ": " suffix ("20th Anniversary Edition").
 const EDITION_FILLER: [&str; 12] = ["the", "and", "with", "track", "tracks", "us", "u.s.", "uk", "international", "japanese", "limited", "digital"];
 
-/// Which track rows start a disc and get a DISC header (multi-disc albums
-/// only; a missing disc number counts as disc 1).
-pub(crate) fn disc_headers(tracks: &[Track]) -> Vec<bool> {
-    let disc = |t: &Track| t.disc.max(1);
-    if !tracks.windows(2).any(|pair| disc(&pair[0]) != disc(&pair[1])) {
-        return vec![false; tracks.len()];
+#[derive(Clone, Copy)]
+pub(crate) struct TrackHeights {
+    pub(crate) head: f32,
+    pub(crate) row: f32,
+    disc: f32,
+}
+
+impl TrackHeights {
+    pub(crate) fn new(snap: impl Fn(f32) -> f32) -> Self {
+        Self { head: snap(27.0), row: snap(52.0), disc: snap(36.0) }
     }
-    tracks.iter().enumerate().map(|(i, t)| i == 0 || disc(&tracks[i - 1]) != disc(t)).collect()
+}
+
+/// Row boundaries below the column headings. Each block includes the
+/// optional disc heading above its track. The last boundary is the total.
+pub(crate) struct TrackRows {
+    pub(crate) heights: TrackHeights,
+    offsets: Vec<f32>,
+}
+
+impl TrackRows {
+    pub(crate) fn new(tracks: &[Track], heights: TrackHeights) -> Self {
+        let disc = |t: &Track| t.disc.max(1);
+        let multi = tracks.windows(2).any(|pair| disc(&pair[0]) != disc(&pair[1]));
+        let mut offsets = Vec::with_capacity(tracks.len() + 1);
+        let mut headers = 0;
+        offsets.push(0.0);
+        for (i, track) in tracks.iter().enumerate() {
+            if multi && (i == 0 || disc(track) != disc(&tracks[i - 1])) {
+                headers += 1;
+            }
+            offsets.push((i + 1) as f32 * heights.row + headers as f32 * heights.disc);
+        }
+        Self { offsets, heights }
+    }
+
+    fn height(&self) -> f32 {
+        *self.offsets.last().unwrap()
+    }
+
+    fn visible(&self, clip: std::ops::Range<f32>) -> std::ops::Range<usize> {
+        let start = self.offsets[1..].partition_point(|&end| end <= clip.start);
+        let end = self.offsets[..self.offsets.len() - 1].partition_point(|&start| start < clip.end);
+        start..end
+    }
+
+    fn has_header(&self, i: usize) -> bool {
+        self.offsets[i + 1] - self.offsets[i] > self.heights.row + self.heights.disc / 2.0
+    }
+
+    pub(crate) fn track_top(&self, i: usize) -> f32 {
+        self.offsets[i + 1] - self.heights.row
+    }
+
+    /// First track whose top is on screen, or the last when scrolled past it.
+    pub(crate) fn first_track_at(&self, y: f32) -> usize {
+        let ends = &self.offsets[1..];
+        ends.partition_point(|&end| end - self.heights.row < y - 0.5).min(ends.len().saturating_sub(1))
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::{Track, TrackHeights, TrackRows};
+
+    #[test]
+    fn visible_slice_keeps_disc_headings_and_partial_tracks() {
+        let tracks: Vec<_> = [0, 1, 2, 2, 0].into_iter().map(|disc| Track { disc, ..Default::default() }).collect();
+        let rows = TrackRows::new(&tracks, TrackHeights::new(|h| h));
+        assert_eq!(rows.height(), 368.0);
+        assert_eq!(rows.visible(0.0..88.0), 0..1);
+        assert_eq!(rows.visible(87.5..140.5), 0..3);
+        assert_eq!(rows.visible(140.0..176.0), 2..3);
+        assert_eq!(rows.visible(228.0..280.0), 3..4);
+        assert_eq!(rows.visible(280.0..368.0), 4..5);
+        assert_eq!(rows.visible(368.0..500.0), 5..5);
+        assert_eq!(rows.first_track_at(176.0), 2);
+        assert_eq!(rows.first_track_at(177.0), 3);
+        assert_eq!(rows.first_track_at(400.0), 4);
+        assert_eq!(TrackRows::new(&[], TrackHeights::new(|h| h)).visible(0.0..80.0), 0..0);
+    }
 }
 
 fn words(s: &str) -> Vec<String> {

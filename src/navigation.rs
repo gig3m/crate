@@ -198,9 +198,6 @@ impl Crate {
         if key.is_empty() {
             return;
         }
-        for (_, a) in self.catalog.artist_albums(&key) {
-            self.request_art(a);
-        }
         self.go(View::Artist { key: key.clone(), name, info: None });
         self.request_sonic_artists(key.clone(), cx);
         self.request_artist_kinds(key.clone(), cx);
@@ -274,9 +271,10 @@ impl Crate {
             {
                 // Test hook: behave as if track N (1-based) was clicked.
                 let auto = std::env::var("CRATE_PLAY_TRACK").ok().and_then(|v| v.parse::<usize>().ok());
-                *slot = Some(tracks.clone());
-                if let Some(n) = auto {
-                    this.play_tracks(album, tracks, n.saturating_sub(1), cx);
+                let autoplay = auto.map(|n| (n.saturating_sub(1), tracks.clone()));
+                *slot = Some(tracks);
+                if let Some((index, tracks)) = autoplay {
+                    this.play_tracks(album, tracks, index, cx);
                 }
                 cx.notify();
             }

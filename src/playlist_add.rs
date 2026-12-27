@@ -4,9 +4,20 @@
 //! named in a small bar at the bottom of the library.
 
 use gpui::{Context, Entity, FontWeight, Window, div, prelude::*, px, rgb};
-use gpui_component::{input::{Input, InputEvent, InputState}, menu::{PopupMenu, PopupMenuItem}};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+};
 
 use crate::{Crate, theme::Theme};
+
+/// State shared by a virtual track's tab stop and its playlist dropdown.
+pub(crate) struct TrackMenu {
+    pub(crate) focus: gpui::FocusHandle,
+    pub(crate) open: std::cell::Cell<bool>,
+}
 
 pub(crate) enum NameFor {
     /// A playlist of these albums' tracks.
@@ -199,41 +210,53 @@ impl Crate {
     /// An "+ Playlist" pill: a new playlist of `keys` (named `name` by
     /// default), or add them to one of your playlists.
     pub(crate) fn playlist_menu(&self, id: impl Into<gpui::ElementId>, keys: Vec<String>, name: String, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.playlist_menu_with(id, keys, name, None, cx)
+        self.playlist_menu_with(Button::new(id).ghost().label("+ Playlist"), keys, name, None, cx)
     }
 
     /// The same menu as a small "+" icon, for track rows: its clicks stay
     /// out of the row (which plays the track).
     pub(crate) fn playlist_menu_icon(&self, id: impl Into<gpui::ElementId>, keys: Vec<String>, name: String, color: u32, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let id = id.into();
+        self.track_menu_icon(id.into(), keys, name, color, None, cx)
+    }
+
+    pub(crate) fn track_menu_icon(
+        &self, id: gpui::ElementId, keys: Vec<String>, name: String, color: u32, state: Option<&std::rc::Rc<TrackMenu>>, cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let wrapper = gpui::ElementId::Name(format!("{id}-wrap").into());
+        let button = Button::new(id)
+            .ghost()
+            .xsmall()
+            .tooltip("Add to playlist")
+            .when_some(state, |button, menu| button.track_focus(&menu.focus))
+            .child(crate::icons::icon("plus", 14.0, color));
         div()
-            .id(gpui::ElementId::Name(format!("{id}-wrap").into()))
+            .id(wrapper)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(self.playlist_menu_with(id, keys, name, Some(color), cx))
+            .child(self.playlist_menu_with(button, keys, name, state, cx))
             .into_any_element()
     }
 
-    fn playlist_menu_with(&self, id: impl Into<gpui::ElementId>, keys: Vec<String>, name: String, icon: Option<u32>, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui_component::{Sizable, button::{Button, ButtonVariants}, menu::DropdownMenu};
+    fn playlist_menu_with(
+        &self, button: Button, keys: Vec<String>, name: String, state: Option<&std::rc::Rc<TrackMenu>>, cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let this = cx.entity().downgrade();
         let keys = std::rc::Rc::new(keys);
-        let button = match icon {
-            Some(c) => Button::new(id).ghost().xsmall().tooltip("Add to playlist").child(crate::icons::icon("plus", 14.0, c)),
-            None => Button::new(id).ghost().label("+ Playlist"),
-        };
-        button
-            .dropdown_menu(move |mut menu, _, cx| {
-                let (t2, k2, n2) = (this.clone(), keys.clone(), name.clone());
-                menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {
-                    let (k, n) = ((*k2).clone(), n2.clone());
-                    t2.update(cx, |this, cx| this.start_naming(NameFor::Albums(k), n, window, cx)).ok();
-                }));
-                let keys = keys.clone();
-                Self::playlist_destinations(this.clone(), menu, cx, move |this, key, title, cx| {
-                    this.add_items_to_playlist((*keys).clone(), key, title, cx);
-                })
+        let dropdown = button.dropdown_menu(move |mut menu, _, cx| {
+            let (t2, k2, n2) = (this.clone(), keys.clone(), name.clone());
+            menu = menu.item(PopupMenuItem::new("New playlist…").on_click(move |_, window, cx| {
+                let (k, n) = ((*k2).clone(), n2.clone());
+                t2.update(cx, |this, cx| this.start_naming(NameFor::Albums(k), n, window, cx)).ok();
+            }));
+            let keys = keys.clone();
+            Self::playlist_destinations(this.clone(), menu, cx, move |this, key, title, cx| {
+                this.add_items_to_playlist((*keys).clone(), key, title, cx);
             })
-            .into_any_element()
+        });
+        if let Some(state) = state.cloned() {
+            dropdown.on_open_change(move |open, _, _| state.open.set(*open)).into_any_element()
+        } else {
+            dropdown.into_any_element()
+        }
     }
 
     /// Refresh the playlist list (sidebar, Playlists page, menus).

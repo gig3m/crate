@@ -774,14 +774,14 @@ impl Crate {
         grid.into_any_element()
     }
 
-    fn browse_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn browse_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let compact = self.ui.compact;
         let sidebar = (!compact).then(|| self.sidebar(t, cx));
 
         let header = matches!(self.view, View::Library).then(|| self.library_header(t, cx));
         let page = match &self.view {
             View::Home => self.home_view(t, cx),
-            View::Artist { key, name, info } => self.artist_view(key, name, info.as_ref(), t, cx),
+            View::Artist { key, name, info } => self.artist_view(key, name, info.as_ref(), t, window, cx),
             View::Library => self.library_grid(t, cx),
             View::Soon("stations") => self.stations_view(t, cx),
             View::Soon("audio") => self.audio_settings_view(t, cx),
@@ -794,7 +794,10 @@ impl Crate {
             View::Soon("queue") => self.queue_view(t, cx),
             View::Soon("sonic") => self.sonic_view(t, cx),
             View::Soon(name) => self.soon_view(name, t),
-            View::Album { ix, tracks } => self.album_view(*ix, tracks.as_deref(), t, cx),
+            View::Album { ix, tracks } => {
+                self.ui.track_heights = album::TrackHeights::new(|h| window.pixel_snap(px(h)).into());
+                self.album_view(*ix, tracks.as_deref(), t, window, cx)
+            }
             View::Playlist { key, title, detail } => self.playlist_view(key, title, detail.as_deref(), t, cx),
             View::Mix { id } => self.mix_view(id, cx),
         };
@@ -868,7 +871,7 @@ impl Render for Crate {
         } else if compact && self.ui.compact_playing && self.playback.now.is_some() {
             self.tile_view(&t, cx)
         } else {
-            self.browse_view(&t, cx)
+            self.browse_view(&t, window, cx)
         };
         let player = (!full_player).then(|| if compact { self.compact_nav(&t, cx) } else { self.player_bar(&t, cx) });
         let palette = self.ui.palette.then(|| self.palette_view(&t, cx));

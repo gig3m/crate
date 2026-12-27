@@ -10,6 +10,32 @@ use crate::{
     theme::Theme,
 };
 
+/// A section inside a scrolling page. Reserve its full height for layout,
+/// then build just the rows inside the current clip, after GPUI has applied
+/// scrolling and resizing. The page and its sidebar keep a single scroll handle.
+pub(crate) fn visible_rows(
+    height: f32,
+    render: impl FnOnce(std::ops::Range<f32>, &mut gpui::Window, &mut gpui::App) -> (f32, gpui::AnyElement) + 'static,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let clip = window.content_mask().bounds;
+            let top = f32::from(clip.top() - bounds.top()).max(0.0);
+            let bottom = f32::from(clip.bottom() - bounds.top()).min(height);
+            // An offscreen section still contributes keyboard focus targets.
+            let clip = if top < bottom { top..bottom } else { 0.0..0.0 };
+            let (y, mut rows) = render(clip, window, cx);
+            let available = gpui::size(gpui::AvailableSpace::Definite(bounds.size.width), gpui::AvailableSpace::MaxContent);
+            rows.prepaint_as_root(bounds.origin + gpui::point(px(0.0), px(y)), available, window, cx);
+            rows
+        },
+        |_, mut rows, window, cx| rows.paint(window, cx),
+    )
+    .w_full()
+    .h(px(height))
+    .flex_none()
+}
+
 fn title(s: &'static str, sub: String, t: &Theme) -> gpui::Div {
     div()
         .px(px(PAD_X))

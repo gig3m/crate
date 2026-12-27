@@ -9,6 +9,46 @@ fn rgba(c: u32, a: f32) -> gpui::Hsla {
     gpui::rgba((c << 8) | (a.clamp(0.0, 1.0) * 255.0) as u32).into()
 }
 
+const ASIDE_W: f32 = 340.0;
+const ASIDE_GAP: f32 = 40.0;
+const GRID_GAP: f32 = 20.0;
+const CARD_GAP: f32 = 8.0;
+const TITLE_H: f32 = 23.0;
+const YEAR_H: f32 = 18.0;
+
+struct Discography {
+    cols: usize,
+    card_w: f32,
+    pitch: f32,
+    gap: f32,
+}
+
+impl Discography {
+    fn new(width: f32, snap: impl Fn(f32) -> f32) -> Self {
+        // Size cards for two to five columns, even when a narrow window
+        // leaves room for only one of the minimum grid's two cards.
+        let main_w = width.max(400.0);
+        let cols = ((main_w + GRID_GAP) / (150.0 + GRID_GAP)).floor().clamp(2.0, 5.0);
+        let card_w = ((main_w - GRID_GAP * (cols - 1.0)) / cols).floor();
+        let cols = if width < 400.0 { 1 } else { cols as usize };
+        // GPUI snaps each length individually. Do the same before multiplying
+        // the row height so rounding never accumulates down the page.
+        let gap = snap(GRID_GAP);
+        let pitch = snap(card_w) + snap(CARD_GAP) * 2.0 + snap(TITLE_H) + snap(YEAR_H) + gap;
+        Self { cols, card_w, pitch, gap }
+    }
+
+    fn height(&self, count: usize) -> f32 {
+        (count.div_ceil(self.cols) as f32 * self.pitch - self.gap).max(0.0)
+    }
+
+    fn visible(&self, clip: std::ops::Range<f32>, count: usize) -> (f32, std::ops::Range<usize>) {
+        let first = (clip.start / self.pitch).floor() as usize;
+        let end = (clip.end / self.pitch).ceil() as usize;
+        (first as f32 * self.pitch, (first * self.cols).min(count)..(end * self.cols).min(count))
+    }
+}
+
 impl Crate {
     /// Start Plex radio seeded from an artist, track or album, on its mix
     /// page (so what plays is listed there). Plex has stations for artists
@@ -47,7 +87,7 @@ impl Crate {
         self.play_mix(id, title, String::new(), crate::mix::MixSource::Radio(key.to_string()), cx);
     }
 
-    pub(crate) fn artist_view(&self, key: &str, name: &str, info: Option<&ArtistInfo>, t: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn artist_view(&self, key: &str, name: &str, info: Option<&ArtistInfo>, t: &Theme, window: &gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let name = if name.is_empty() { info.map(|i| i.title.clone()).unwrap_or_default() } else { name.to_string() };
         let mut albums: Vec<_> = self.catalog.artist_albums(key).collect();
         albums.sort_by(|a, b| b.1.year.cmp(&a.1.year));
@@ -216,31 +256,28 @@ impl Crate {
             })
             .collect();
 
-        // Albums: five columns at the canvas width.
-        let main_w = (self.ui.content_w - 340.0 - 40.0).max(400.0);
-        let cols = ((main_w + 20.0) / (150.0 + 20.0)).floor().clamp(2.0, 5.0) as usize;
-        let card_w = ((main_w - 20.0 * (cols as f32 - 1.0)) / cols as f32).floor();
         // Discography tabs (canvas): Albums / Singles & EPs / Live, from the
         // library's Format and Subformat tags (plus "Live at…" titles, since
         // live albums are often untagged). Only tabs with albums show.
         let kinds = self.artist_kinds.get(key).and_then(Option::as_ref);
         let kind_of = |a: &Album| -> usize {
+            match kinds {
+                Some((small, _)) if small.contains(&a.rating_key) => return 1,
+                Some((_, live)) if live.contains(&a.rating_key) => return 2,
+                _ => {}
+            }
             let t = a.title.to_lowercase();
             let live_title = t == "live"
                 || ["live at ", "live from ", "live in "].iter().any(|p| t.starts_with(p))
                 || ["(live)", "[live]", "(live at", "(live from", "(live in"].iter().any(|p| t.contains(p))
                 || t.ends_with(" - live");
-            match &kinds {
-                Some((small, _)) if small.contains(&a.rating_key) => 1,
-                Some((_, live)) if live.contains(&a.rating_key) => 2,
-                _ if live_title => 2,
-                _ => 0,
-            }
+            if live_title { 2 } else { 0 }
         };
-        let counts = albums.iter().fold([0usize; 3], |mut c, (_, a)| {
-            c[kind_of(a)] += 1;
-            c
-        });
+        let mut groups: [Vec<usize>; 3] = Default::default();
+        for (ix, a) in albums {
+            groups[kind_of(a)].push(ix);
+        }
+        let counts = groups.each_ref().map(Vec::len);
         // This artist's chosen tab if it still has albums, else the first that does.
         let want = self.artist_tabs.get(key).copied().unwrap_or(0).min(2);
         let tab = if counts[want] > 0 { want } else { (0..3).find(|&i| counts[i] > 0).unwrap_or(0) };
@@ -274,25 +311,34 @@ impl Crate {
                 }),
             )
         });
-        let cards: Vec<_> = albums
-            .iter()
-            .filter(|(_, a)| kind_of(a) == tab)
-            .map(|(ix, a)| {
-                let ix = *ix;
-                let cover = self.cover_image(&a.thumb, "", card_w, 8.0).into_any_element();
-                div()
+        let indices = std::mem::take(&mut groups[tab]);
+        let grid = Discography::new(self.ui.content_w - ASIDE_W - ASIDE_GAP, |v| window.pixel_snap(px(v)).into());
+        let cards = crate::pages::visible_rows(grid.height(indices.len()), cx.processor(move |this, clip, _, cx| {
+            let (y, range) = grid.visible(clip, indices.len());
+            let t = &this.theme;
+            let card = |&ix: &usize| {
+                let a = this.catalog.albums().get(ix)?;
+                this.request_art(a);
+                let cover = this.cover_image(&a.thumb, "", grid.card_w, 8.0).into_any_element();
+                Some(div()
                     .id(("aa", ix))
-                    .w(px(card_w))
+                    .w(px(grid.card_w))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(CARD_GAP))
                     .cursor_pointer()
                     .child(cover)
-                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).truncate().child(a.title.clone()))
-                    .child(div().font_family(MONO).text_size(px(11.0)).text_color(rgb(t.muted)).child(a.year.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_album(ix, cx)))
-            })
-            .collect();
+                    .child(div().h(px(TITLE_H)).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).truncate().child(a.title.clone()))
+                    .child(div().h(px(YEAR_H)).font_family(MONO).text_size(px(11.0)).text_color(rgb(t.muted)).child(a.year.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_album(ix, cx))))
+            };
+            // Wrapping independently could move a card into the next row at
+            // fractional display scales, out of sync with the visible range.
+            let rows = indices[range].chunks(grid.cols).map(|chunk| {
+                div().w_full().flex().gap(px(grid.gap)).children(chunk.iter().filter_map(&card))
+            });
+            (y, div().w_full().flex().flex_col().gap(px(grid.gap)).children(rows).into_any_element())
+        }));
         let h2 = |s: &'static str| div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text_strong)).child(s);
         let left = div()
             .flex_1()
@@ -307,7 +353,7 @@ impl Crate {
                     .flex_col()
                     .gap(px(14.0))
                     .child(div().flex().items_center().justify_between().child(h2(["Albums", "Singles & EPs", "Live"][tab])).children(tabs_el))
-                    .child(div().flex().flex_wrap().gap(px(20.0)).children(cards)),
+                    .child(cards),
             );
 
         // Aside: similar artists you have, biography.
@@ -357,7 +403,7 @@ impl Crate {
             .map(|v| v.iter().filter_map(|k| self.catalog.album_index(k).map(|ix| (ix, &self.catalog.albums()[ix]))).take(6).collect())
             .unwrap_or_default();
         let aside = div()
-            .w(px(340.0))
+            .w(px(ASIDE_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -444,7 +490,7 @@ impl Crate {
                         .on_click(cx.listener(move |this, _, _, cx| this.load_artist_info(retry_key.clone(), cx)))))
             })
             .child(actions)
-            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().gap(px(40.0)).child(left).child(aside))
+            .child(div().px(px(PAD_X)).pb(px(40.0)).flex().gap(px(ASIDE_GAP)).child(left).child(aside))
             .into_any_element()
     }
 
@@ -536,5 +582,35 @@ impl Crate {
         for (t, ..) in info.popular.iter().take(5) {
             self.request_thumb(&t.thumb);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Discography;
+
+    #[test]
+    fn discography_clips_whole_rows_and_limits_the_last_row_to_real_cards() {
+        let grid = Discography::new(748.0, |v| v);
+        assert_eq!(grid.cols, 4);
+        assert_eq!(grid.height(0), 0.0);
+        assert_eq!(grid.height(9), 727.0);
+        assert_eq!(grid.visible(0.0..249.0, 9), (0.0, 0..4));
+        assert_eq!(grid.visible(248.0..250.0, 9), (0.0, 0..8));
+        assert_eq!(grid.visible(249.0..727.0, 9), (249.0, 4..9));
+        assert_eq!(grid.visible(720.0..727.0, 9), (498.0, 8..9));
+        assert_eq!(grid.visible(750.0..900.0, 9).1, 9..9);
+        assert_eq!(Discography::new(332.0, |v| v).cols, 1);
+        assert_eq!(Discography::new(400.0, |v| v).cols, 2);
+        assert_eq!(Discography::new(1240.0, |v| v).cols, 5);
+    }
+
+    #[test]
+    fn fractional_scale_preserves_the_last_album_and_snaps_each_card_dimension() {
+        let grid = Discography::new(744.0, |v| (v * 1.25 - 0.5).ceil() / 1.25);
+        assert_eq!(grid.cols, 4);
+        // 214 px cover, 2 x 10 px padding, 29 px title, 22 px year and 25 px gap.
+        assert_eq!(grid.pitch * 1.25, 310.0);
+        assert_eq!(grid.visible(23.0 * grid.pitch..grid.height(93), 93).1, 92..93);
     }
 }
