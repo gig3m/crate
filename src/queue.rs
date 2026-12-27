@@ -1,6 +1,8 @@
 //! Queue modes: shuffle and repeat, plus keeping the engine's upcoming
 //! tracks in step with `Now::tracks` (gapless appends and reorders).
 
+use std::collections::VecDeque;
+
 use gpui::Context;
 
 use crate::{Crate, Item, Source, plex::Track};
@@ -49,7 +51,42 @@ fn move_track(tracks: &mut [Track], from: usize, to: usize) {
     }
 }
 
+/// Fades apply only between albums. A queue edit changes the fade into
+/// the moved song and the songs following its old and new positions.
+fn fade_into(prev: Option<&Track>, track: &Track, fade_ms: u32) -> u32 {
+    if fade_ms > 0 && prev.is_some_and(|p| p.album_key != track.album_key) { fade_ms } else { 0 }
+}
+
+fn refresh_fade(items: &mut VecDeque<Item>, first: usize, tracks: &[Track], i: usize, fade_ms: u32) {
+    if let Some(item) = items.get_mut(i - first) {
+        item.fade_ms = fade_into(tracks.get(i - 1), &tracks[i], fade_ms);
+    }
+}
+
 impl Edit {
+    /// Apply an already staged edit to the matching unopened audio items.
+    fn apply_to_items(self, items: &mut VecDeque<Item>, first: usize, tracks: &[Track], fade_ms: u32) {
+        match self {
+            Self::Remove(i) => {
+                items.remove(i - first);
+                refresh_fade(items, first, tracks, i, fade_ms);
+            }
+            Self::Move { from, to } => {
+                if from.abs_diff(to) == 1 {
+                    items.swap(from - first, to - first);
+                } else {
+                    let moved = items.remove(from - first).unwrap();
+                    items.insert(to - first, moved);
+                }
+                let successor = if from < to { from } else { from + 1 };
+                for i in [successor, to, to + 1] {
+                    refresh_fade(items, first, tracks, i, fade_ms);
+                }
+            }
+            Self::Clear => unreachable!("clear replaces the queue"),
+        }
+    }
+
     fn stage(self, tracks: &mut Vec<Track>, first: usize, stop: &mut Option<usize>) -> Option<PendingEdit> {
         let stop_before = *stop;
         let editable = first..tracks.len();
@@ -179,15 +216,13 @@ impl Crate {
     /// held under 1/peak so it can't clip; 1.0 when off or not analyzed.
     pub(crate) fn level_gain(&self, t: &Track) -> f32 {
         use crate::theme::Leveling;
-        let Some(g) = self.gains.get(&t.rating_key) else { return 1.0 };
-        let album_in_order = !self.playback.shuffle && self.playback.now.as_ref().is_some_and(|n| n.context_key.as_deref() == Some(t.album_key.as_str()));
         let use_album = match self.leveling {
             Leveling::Off => return 1.0,
             Leveling::Track => false,
             Leveling::Album => true,
-            Leveling::Smart => album_in_order,
+            Leveling::Smart => !self.playback.shuffle && self.playback.now.as_ref().is_some_and(|n| n.context_key.as_deref() == Some(t.album_key.as_str())),
         };
-        linear_gain(g, use_album)
+        self.gains.get(&t.rating_key).map_or(1.0, |g| linear_gain(g, use_album))
     }
 
     /// Engine items for `tracks`, with leveling gains and sweet fades.
@@ -200,14 +235,19 @@ impl Crate {
             .enumerate()
             .map(|(i, t)| {
                 let before = if i == 0 { prev } else { tracks.get(i - 1) };
-                // Sweet fades only between albums: gapless inside an album is never broken.
-                let fade = match before {
-                    Some(b) if fade_ms > 0 && b.album_key != t.album_key => fade_ms,
-                    _ => 0,
-                };
-                Item { src: self.source(t), gain: self.level_gain(t), fade_ms: fade }
+                Item { src: self.source(t), gain: self.level_gain(t), fade_ms: fade_into(before, t, fade_ms) }
             })
             .collect()
+    }
+
+    /// A refresh may arrive before the decoder claims even the first
+    /// track. It still starts at the seek offset, with no preceding fade.
+    pub(crate) fn starting_sources(&self, tracks: &[Track], ms: u64) -> Vec<Item> {
+        let mut queue = self.sources(tracks, None);
+        if ms > 0 && let Some(first) = queue.first_mut() && let Some(at) = first.src.starting_at(ms) {
+            first.src = at;
+        }
+        queue
     }
 
     fn source(&self, t: &Track) -> Source {
@@ -292,7 +332,7 @@ impl Crate {
     /// Retries if the decoder opens a track meanwhile.
     pub(crate) fn sync_upcoming(&mut self) {
         for _ in 0..5 {
-            let Some(started) = self.playback.engine.as_ref().map(|e| e.started()) else { return };
+            let Some(started) = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started()) else { return };
             if self.hand_over(started) {
                 return;
             }
@@ -315,8 +355,12 @@ impl Crate {
             // "Stop after": nothing past that track.
             _ => first..self.playback.stop_after.map(|s| (s + 1).max(first)).unwrap_or(now.tracks.len()).min(now.tracks.len()),
         };
-        let prev = range.start.checked_sub(1).and_then(|p| now.tracks.get(p));
-        let srcs = self.sources(&now.tracks[range.clone()], prev);
+        let tracks = &now.tracks[range.clone()];
+        let srcs = if started == 0 {
+            self.starting_sources(tracks, now.start_ms)
+        } else {
+            self.sources(tracks, now.tracks.get(first - 1))
+        };
         if !engine.replace_upcoming(started, srcs) {
             return false;
         }
@@ -325,6 +369,49 @@ impl Crate {
             n.engine_end = end;
         }
         true
+    }
+
+    /// Ordinary edits can reuse the decoder's prepared sources and gains.
+    /// Stop marks and repeat-one can change which tracks the engine owns.
+    /// During a download, a local copy may be ready before the album's
+    /// final refresh. Resolve sources again until the job finishes.
+    fn can_patch(&self, old_len: usize) -> bool {
+        self.offline.job.is_none() && self.playback.stop_after.is_none() && self.playback.repeat != Repeat::One
+            && self.playback.now.as_ref().is_some_and(|n| n.engine_end == old_len)
+    }
+
+    fn patch_upcoming(&mut self, started: usize, old_len: usize, edit: impl FnOnce(&mut VecDeque<Item>, usize, &[Track])) -> bool {
+        let (Some(engine), Some(now)) = (&self.playback.engine, &mut self.playback.now) else { return false };
+        let first = now.start_idx + started;
+        if first > old_len || !engine.edit_upcoming(started, old_len - first, |items| edit(items, first, &now.tracks)) {
+            return false;
+        }
+        now.engine_end = now.tracks.len();
+        true
+    }
+
+    fn hand_over_insert(&mut self, started: usize, at: usize, old_len: usize) -> bool {
+        if !self.can_patch(old_len) {
+            return self.hand_over(started);
+        }
+        let tracks = &self.playback.now.as_ref().unwrap().tracks;
+        let end = at + (tracks.len() - old_len);
+        let added = self.sources(&tracks[at..end], tracks.get(at - 1));
+        let fade_ms = self.playback.fade_secs.min(12) * 1000;
+        self.patch_upcoming(started, old_len, |items, first, tracks| {
+            let offset = at - first;
+            if offset == items.len() {
+                items.extend(added);
+            } else {
+                // Play next inserts at the front, or just after the
+                // first track if the decoder hasn't opened it yet.
+                items.reserve(added.len());
+                for item in added.into_iter().rev() {
+                    items.insert(offset, item);
+                }
+                refresh_fade(items, first, tracks, end, fade_ms);
+            }
+        })
     }
 
     /// The first queue index that can still be edited: after the current
@@ -342,8 +429,17 @@ impl Crate {
             let started = self.playback.engine.as_ref().filter(|e| !e.is_closed()).map(|e| e.started());
             let first = self.first_editable();
             let now = self.playback.now.as_mut()?;
+            let old_len = now.tracks.len();
             let pending = edit.stage(&mut now.tracks, first, &mut self.playback.stop_after)?;
-            if started.is_none_or(|s| self.hand_over(s)) {
+            let fade_ms = self.playback.fade_secs.min(12) * 1000;
+            // A clear drops a potentially huge queue. Use replacement so
+            // the old sources are freed after releasing the decoder lock.
+            let accepted = match started {
+                None => true,
+                Some(s) if matches!(edit, Edit::Clear) || !self.can_patch(old_len) => self.hand_over(s),
+                Some(s) => self.patch_upcoming(s, old_len, |items, first, tracks| edit.apply_to_items(items, first, tracks, fade_ms)),
+            };
+            if accepted {
                 let removed = pending.commit(self.playback.now.as_mut()?, started.is_some());
                 self.queue_changed();
                 return Some(removed);
@@ -408,7 +504,7 @@ impl Crate {
 
     /// Play next (right after what the engine has already opened) or add to
     /// the end of the queue. Nothing playing: these start a queue.
-    pub(crate) fn enqueue(&mut self, tracks: Vec<Track>, next: bool, label: String, cx: &mut Context<Self>) {
+    pub(crate) fn enqueue(&mut self, mut tracks: Vec<Track>, next: bool, label: String, cx: &mut Context<Self>) {
         if tracks.is_empty() {
             self.status = format!("{label}: nothing to queue").into();
             cx.notify();
@@ -436,34 +532,25 @@ impl Crate {
             let Some(now) = self.playback.now.as_mut() else { return };
             let opened = now.start_idx + decoded;
             let at = if next { (now.idx + 1).max(opened) } else { now.tracks.len() }.min(now.tracks.len());
-            now.tracks.splice(at..at, tracks.iter().cloned());
-            // Tracks before `at` that were handed to the engine shift with the insert.
-            if now.engine_end > at {
-                now.engine_end += n;
-            }
+            let old_len = now.tracks.len();
+            now.tracks.splice(at..at, tracks);
             // The "stop after" mark stays on its track.
             self.playback.stop_after = stop0.map(|s| if at <= s { s + n } else { s });
-            match started {
-                // No live engine (finished or stopped): nothing to hand over.
-                None => {
-                    placed = Some(at);
-                    break;
+            let Some(started) = started else {
+                // A closed engine's end still points to the first unsent track.
+                if now.engine_end > at {
+                    now.engine_end += n;
                 }
-                Some(s) if self.hand_over(s) => {
-                    placed = Some(at);
-                    break;
-                }
-                Some(_) => {
-                    // Undo and retry from where the decoder is now.
-                    self.playback.stop_after = stop0;
-                    if let Some(now) = self.playback.now.as_mut() {
-                        now.tracks.drain(at..at + n);
-                        if now.engine_end > at + n {
-                            now.engine_end -= n;
-                        }
-                    }
-                }
+                placed = Some(at);
+                break;
+            };
+            if self.hand_over_insert(started, at, old_len) {
+                placed = Some(at);
+                break;
             }
+            // Undo and retry from where the decoder is now.
+            self.playback.stop_after = stop0;
+            tracks = self.playback.now.as_mut().unwrap().tracks.drain(at..at + n).collect();
         }
         let Some(at) = placed else {
             self.status = "Couldn't queue that (playback moved on); try again".into();
@@ -486,6 +573,7 @@ impl Crate {
             let missing: Vec<String> = self.missing_gains(&all[at.min(all.len())..(at + 50).min(all.len())], 0);
             if missing.is_empty() {
                 self.play_from(at, 0, cx);
+                self.fill_queue_gains(at, cx);
             } else {
                 // Leveling: the first new track needs its gain before it starts (bounded).
                 // Pause/Stop cancel the wait (they clear pending_start); Play/Next start at once.
@@ -496,20 +584,16 @@ impl Crate {
                 cx.spawn(async move |this, cx| {
                     let res = rx.await;
                     this.update(cx, |this, cx| {
-                        match res {
-                            Ok(Ok(found)) => this.gains.extend(found),
-                            Ok(Err(e)) => eprintln!("[crate] loudness: {e:#}"),
-                            Err(_) => {}
+                        if let Ok(result) = res {
+                            this.apply_gains(result);
                         }
                         let current = this.playback.now.as_ref().is_some_and(|n| n.queue_id == qid);
                         // Start only if still waiting (nothing paused, stopped or started it).
                         let stopped = this.playback.stop_after.is_some_and(|s| this.playback.now.as_ref().is_some_and(|n| n.engine_end > s));
-                        if current && !stopped && this.playback.pending_start == Some(qid) && this.playback.now.as_ref().is_some_and(|n| n.finished && !n.stopped) {
-                            this.play_from(at, 0, cx);
-                        }
-                        // Either way, while it's the current queue: retune and load the rest.
                         if current {
-                            this.sync_upcoming();
+                            if !stopped && this.playback.pending_start == Some(qid) && this.playback.now.as_ref().is_some_and(|n| n.finished && !n.stopped) {
+                                this.play_from(at, 0, cx);
+                            }
                             this.fill_queue_gains(at, cx);
                         }
                     })
@@ -518,7 +602,7 @@ impl Crate {
                 .detach();
             }
         } else if self.leveling != crate::theme::Leveling::Off {
-            // Loudness for the new tracks, then retune the engine's upcoming ones.
+            // Prioritize the new tracks, then retry any failed batches.
             self.fill_queue_gains(at, cx);
         }
         cx.notify();
@@ -784,6 +868,38 @@ mod edit_tests {
         now.move_to_slots(1, undo);
         assert_eq!(keys(&now), ["a", "c", "a", "b", "a"]);
         assert_eq!(now.orig_order, [0, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn edits_keep_gains_and_recompute_only_changed_album_boundaries() {
+        // The first two tracks are already playing or opened. Repeated
+        // albums and titles can still have different files and gains.
+        let original: Vec<_> = ["a", "a", "a", "b", "b", "c", "a", "c", "c"].iter().enumerate()
+            .map(|(i, &key)| Track { album_key: key.into(), part_key: i.to_string(), playlist_item: i as u64, ..Default::default() })
+            .collect();
+        for first in [1, 2, 4] {
+            let build = |tracks: &[Track]| -> VecDeque<_> {
+                (first..tracks.len()).map(|i| Item {
+                    src: Source::File(tracks[i].part_key.clone().into()),
+                    gain: tracks[i].playlist_item as f32 / 10.0,
+                    fade_ms: if tracks[i - 1].album_key == tracks[i].album_key { 0 } else { 3000 },
+                }).collect()
+            };
+            for from in first..original.len() {
+                for to in first..original.len() {
+                    let edit = if from == to { Edit::Remove(from) } else { Edit::Move { from, to } };
+                    let mut tracks = original.clone();
+                    let mut items = build(&tracks);
+                    edit.stage(&mut tracks, first, &mut None).unwrap();
+                    edit.apply_to_items(&mut items, first, &tracks, 3000);
+                    let expected = build(&tracks);
+                    assert_eq!(items.len(), expected.len());
+                    for (item, want) in items.iter().zip(expected) {
+                        assert_eq!((item.src.label(), item.gain, item.fade_ms), (want.src.label(), want.gain, want.fade_ms));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

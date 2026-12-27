@@ -371,7 +371,34 @@ impl Engine {
         if q.closed || q.started != started {
             return false;
         }
-        q.items = upcoming.into();
+        let old = std::mem::replace(&mut q.items, upcoming.into());
+        drop(q);
+        drop(old);
+        true
+    }
+
+    /// The single queue writer computed gains from `started` onward.
+    /// Leave any tracks the decoder claimed in the meantime untouched.
+    pub fn set_upcoming_gains(&self, started: usize, gains: &[f32]) {
+        let mut q = self.queue.lock().unwrap();
+        if !q.closed && let Some(skip) = q.started.checked_sub(started)
+            && let Some(remaining) = gains.get(skip..) && remaining.len() == q.items.len()
+        {
+            for (item, &gain) in q.items.iter_mut().zip(remaining) {
+                item.gain = gain;
+            }
+        }
+    }
+
+    /// Edit an exact snapshot of the unopened queue. Prepare any new
+    /// sources before calling: the decoder shares this lock. Never call
+    /// back into the engine or do I/O from the closure.
+    pub fn edit_upcoming(&self, started: usize, len: usize, edit: impl FnOnce(&mut VecDeque<Item>)) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if q.closed || q.started != started || q.items.len() != len {
+            return false;
+        }
+        edit(&mut q.items);
         true
     }
 }

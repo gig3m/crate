@@ -107,6 +107,7 @@ impl Crate {
         if let Err(e) = theme::save_leveling(l) {
             self.status = format!("Couldn't save the leveling setting: {e}").into();
         }
+        self.sync_queue_gains();
         if let Some(now) = &self.playback.now {
             self.fill_queue_gains(now.idx, cx);
         }

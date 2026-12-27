@@ -283,23 +283,16 @@ impl Crate {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             this.update(cx, |this, cx| {
-                match res {
-                    Ok(Ok(found)) => this.gains.extend(found),
-                    Ok(Err(e)) => eprintln!("[crate] loudness: {e:#}"),
-                    Err(_) => {}
+                if let Ok(result) = res {
+                    this.apply_gains(result);
                 }
                 // Start only if this queue is still the one waiting (nothing stopped,
                 // paused, skipped or replaced it meanwhile).
                 if this.playback.pending_start == Some(seq) && this.playback.engine.is_none() {
                     this.play_from(start, 0, cx);
                 }
-                // Either way, while it's the current queue: load the rest and retune
-                // the engine's unopened tracks (it may have been started by Play).
                 if let Some(n) = this.playback.now.as_ref().filter(|n| n.queue_id == seq) {
-                    let idx = n.idx;
-                    // Apply the gains just received now, not after the rest load.
-                    this.sync_upcoming();
-                    this.fill_queue_gains(idx, cx);
+                    this.fill_queue_gains(n.idx, cx);
                 }
             })
             .ok();
@@ -318,7 +311,7 @@ impl Crate {
         tracks[from..]
             .iter()
             .chain(&tracks[..from])
-            .filter(|t| !self.gains.contains_key(&t.rating_key) && seen.insert(t.rating_key.as_str()))
+            .filter(|t| !crate::providers::external(&t.rating_key) && !self.gains.contains_key(&t.rating_key) && seen.insert(t.rating_key.as_str()))
             .map(|t| t.rating_key.clone())
             .collect()
     }
@@ -329,24 +322,50 @@ impl Crate {
         self.fetch_gains(self.missing_gains(&now.tracks, from), cx);
     }
 
-    /// Fetch loudness in the background, then re-hand the engine its
-    /// unopened tracks with their gains (the playing one keeps its gain).
+    /// Retune only unopened tracks. Compute the gains outside the decoder
+    /// lock and keep all prepared sources, offsets and fades intact.
+    pub(crate) fn sync_queue_gains(&mut self) {
+        if self.offline.job.is_some() {
+            // An in-progress album may already have new local copies.
+            self.sync_upcoming();
+            return;
+        }
+        let (Some(engine), Some(now)) = (&self.playback.engine, &self.playback.now) else { return };
+        if engine.is_closed() {
+            return;
+        }
+        let started = engine.started();
+        let Some(tracks) = now.tracks.get(now.start_idx + started..now.engine_end) else { return };
+        let gains: Vec<_> = tracks.iter().map(|t| self.level_gain(t)).collect();
+        engine.set_upcoming_gains(started, &gains);
+    }
+
+    /// The cache is shared across queues. A late answer may affect a
+    /// manual start or a replacement queue with some of the same songs.
+    pub(crate) fn apply_gains(&mut self, result: anyhow::Result<Vec<(String, crate::plex::Gain)>>) {
+        let found = match result {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("[crate] loudness: {e:#}");
+                Vec::new()
+            }
+        };
+        let retune = !found.is_empty() && self.leveling != theme::Leveling::Off;
+        self.gains.extend(found);
+        // Even a failed batch may coincide with a newly available file.
+        if retune || self.offline.job.is_some() {
+            self.sync_queue_gains();
+        }
+    }
+
     fn fetch_gains(&mut self, missing: Vec<String>, cx: &mut Context<Self>) {
         if missing.is_empty() {
-            self.sync_upcoming();
             return;
         }
         let rx = plex_call(move |c| async move { c.track_gains(missing).await });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
-                this.update(cx, |this, _| {
-                    match res {
-                        Ok(found) => this.gains.extend(found),
-                        Err(e) => eprintln!("[crate] loudness: {e:#}"),
-                    }
-                    this.sync_upcoming();
-                })
-                .ok();
+                this.update(cx, |this, _| this.apply_gains(res)).ok();
             }
         })
         .detach();
@@ -389,15 +408,7 @@ impl Crate {
         let Some(now) = self.playback.now.as_ref() else { return };
         let tracks = &now.tracks;
         let range = self.engine_slice(tracks, idx);
-        let mut queue = self.sources(&tracks[range.clone()], None);
-        // A seek into a transcoded track that isn't cached: Plex starts the
-        // encode there rather than from 0:00.
-        if ms > 0
-            && let Some(first) = queue.first_mut()
-            && let Some(at) = first.src.starting_at(ms)
-        {
-            first.src = at;
-        }
+        let queue = self.starting_sources(&tracks[range.clone()], ms);
         let eq = self.eq_gains();
         let Some(now) = self.playback.now.as_mut() else { return };
         match Engine::play_from(queue, ms, self.playback.target.clone()) {

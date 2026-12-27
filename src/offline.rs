@@ -607,8 +607,8 @@ impl Crate {
             a.failed = None;
             self.offline.queue.insert(a.key.clone());
         }
-        let flipped_back = !orphans.is_empty() && !refetch;
-        if !orphans.is_empty() {
+        let retired_parts = !orphans.is_empty();
+        if retired_parts {
             // The album's download may be writing one of these: stop it
             // first, and queue the album again for anything still missing.
             if let Some(j) = self.offline.job.as_ref().filter(|j| j.key == album_key) {
@@ -622,7 +622,7 @@ impl Crate {
             }
         }
         // Back on files that are all kept: complete again.
-        if flipped_back && let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == album_key) {
+        if retired_parts && !refetch && let Some(a) = self.offline.index.albums.iter_mut().find(|a| a.key == album_key) {
             a.complete = !a.tracks.is_empty() && a.tracks.iter().all(|t| present(&self.offline.index.receipts, &t.part_key));
             if a.complete {
                 a.failed = None;
@@ -630,6 +630,9 @@ impl Crate {
         }
         if changed {
             self.save_offline();
+            if retired_parts {
+                self.sync_upcoming();
+            }
         }
         if refetch {
             self.pump_offline(cx);
@@ -668,6 +671,9 @@ impl Crate {
                 }
             }
             self.save_offline();
+            // Queued items can keep their source across edits. Replace
+            // any unopened file references as soon as we remove the files.
+            self.sync_upcoming();
         }
         cx.notify();
     }
