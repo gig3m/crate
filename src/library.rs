@@ -100,7 +100,8 @@ impl Crate {
         let gen_id = self.lib_gen;
         let section = crate::section();
         let query = self.lib_filters.iter().map(|f| f.query.as_str()).chain(std::iter::once(self.lib_sort.param())).collect::<Vec<_>>().join("&");
-        let rx = crate::plex_call(move |c| async move { c.album_keys_where(&section, &query).await });
+        let albums = self.catalog.albums().clone();
+        let rx = crate::plex_call(move |c| async move { c.album_order(&section, &query, albums).await });
         cx.spawn(async move |this, cx| {
             let res = rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("album order request stopped")));
             this.update(cx, |this, cx| {
@@ -108,8 +109,8 @@ impl Crate {
                     return;
                 }
                 match res {
-                    Ok(keys) => {
-                        let view = this.catalog.ordered_indices(&keys);
+                    Ok(order) => {
+                        let view = this.catalog.ordered_indices(order);
                         this.catalog.set_order(Some(view));
                         if matches!(this.view, crate::View::Library) {
                             this.ui.cursor = None;

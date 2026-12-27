@@ -154,6 +154,13 @@ impl MediaVersion {
     }
 }
 
+/// Plex returns ordered keys. Mixed libraries sort positions in the
+/// displayed snapshot, which also supplies the tie order for stable sorts.
+pub(crate) enum AlbumOrder {
+    Plex(Vec<String>),
+    Snapshot { albums: Arc<Vec<Album>>, indices: Vec<usize> },
+}
+
 #[derive(Default)]
 pub struct Index {
     version: Option<MediaVersion>,
@@ -254,9 +261,12 @@ impl Index {
         data.albums.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(a.artist.cmp(&b.artist)).then(a.title.cmp(&b.title)));
         data
     }
+    fn track_ids(&self, key: &str) -> Result<&[String]> {
+        self.by_album.get(key).or_else(|| self.by_artist.get(key)).map(Vec::as_slice).context("Source or album unavailable")
+    }
+
     pub fn tracks(&self, key: &str) -> Result<Vec<Track>> {
-        let ids = self.by_album.get(key).or_else(|| self.by_artist.get(key)).context("Source or album unavailable")?;
-        Ok(ids.iter().map(|id| self.entries[id].track.clone()).collect())
+        Ok(self.track_ids(key)?.iter().map(|id| self.entries[id].track.clone()).collect())
     }
 }
 enum MediaScope<'a> {

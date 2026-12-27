@@ -542,12 +542,17 @@ async fn merged_catalog_preserves_distinct_editions_and_isolates_source_filters(
     lib.db.lock().unwrap().execute("INSERT INTO albums VALUES('plex',?)", [serde_json::to_vec(&vec![plex])?])?;
     *lib.data.write().unwrap() = Arc::new(Index::build(vec![local.clone(), remote.clone(), edition.clone()]));
     let c = client(lib.clone());
-    assert_eq!(lib.snapshot()?.len(), 4);
+    let albums = Arc::new(lib.snapshot()?);
+    assert_eq!(albums.len(), 4);
     assert_eq!(lib.preferred(&remote.track), local.path);
     assert!(lib.preferred(&edition.track).is_none());
-    assert_eq!(c.album_keys_where("", "sort=titleSort").await?.len(), 3);
-    assert_eq!(c.album_keys_where("", "source=plex&sort=titleSort").await?, vec!["1"]);
-    assert_eq!(c.album_keys_where("", &format!("source={id}&sort=titleSort")).await?, vec![local.track.album_key]);
+    let order = async |filter: &str| -> Result<Vec<String>> {
+        let AlbumOrder::Snapshot { indices, .. } = c.album_order("", filter, albums.clone()).await? else { panic!("expected a mixed order") };
+        Ok(indices.iter().map(|&i| albums[i].rating_key.clone()).collect())
+    };
+    assert_eq!(order("sort=titleSort").await?.len(), 3);
+    assert_eq!(order("source=plex&sort=titleSort").await?, vec!["1"]);
+    assert_eq!(order(&format!("source={id}&sort=titleSort")).await?, vec![local.track.album_key]);
     let hits = c.search(&local.track.title, "").await?;
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().any(|h| h.rating_key == local.track.rating_key));
@@ -557,6 +562,61 @@ async fn merged_catalog_preserves_distinct_editions_and_isolates_source_filters(
     assert_eq!(count, 2);
     assert_eq!(c.playlist_tracks(&key, 10).await?[1].rating_key, mixed[1]);
     assert!(c.add_to_playlist("123", &mixed).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_orders_use_the_displayed_albums_and_keep_ties_and_plex_ranks() -> Result<()> {
+    let lib = Library::new(Config::default(), true, Connection::open_in_memory()?)?;
+    let c = client(lib.clone());
+    // The displayed snapshot can be ahead of or behind the database.
+    // This one has two tied local albums and three Plex albums.
+    let albums = Arc::new(["3", "src-lb", "2", "src-la", "1"].map(|key| Album {
+        rating_key: key.into(), artist_key: String::new(), title: "Tie".into(), artist: "Band".into(),
+        added_at: 123, year: "1993".into(), thumb: String::new(),
+    }).to_vec());
+    let order = async |query: &str| -> Result<Vec<usize>> {
+        let AlbumOrder::Snapshot { indices, .. } = c.album_order("1", query, albums.clone()).await? else { panic!("expected a mixed order") };
+        Ok(indices)
+    };
+    assert_eq!(order("sort=titleSort").await?, [0, 1, 2, 3, 4]);
+    assert_eq!(order("source=src-l&decade=1990&sort=year:desc").await?, [1, 3]);
+    lib.db.lock().unwrap().execute_batch("INSERT INTO rating VALUES('src-la',9),('src-lb',9)")?;
+    let (url, server) = fixture(vec![json!({"MediaContainer":{"Metadata":[
+        {"ratingKey":"1","title":"One"},{"ratingKey":"3","title":"Three"}
+    ]}})]);
+    c.connect(url, String::new());
+    assert_eq!(order("userRating>>=8&sort=userRating:desc").await?, [1, 3, 4, 0]);
+    assert_eq!(server.join().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn artist_preview_and_album_stats_keep_track_order_plays_and_cleared_ratings() -> Result<()> {
+    let lib = Library::new(Config::default(), false, Connection::open_in_memory()?)?;
+    let mut entries = Vec::new();
+    for i in (1..=12).rev() {
+        let mut e = jellyfin::entry("src-j00000000000000000000000000000000", &item())?;
+        e.track.rating_key = format!("track{i}");
+        e.track.album_key = "album".into();
+        e.track.track_no = i;
+        e.track.rating = Some(6.0);
+        e.artist_key = "artist".into();
+        entries.push(e);
+    }
+    *lib.data.write().unwrap() = Arc::new(Index::build(entries));
+    lib.db.lock().unwrap().execute_batch("
+        INSERT INTO rating VALUES('album',10),('track1',NULL),('track2',8);
+        INSERT INTO history VALUES('track1',1),('track1',1),('track12',2);")?;
+    let artist = lib.index().artist("artist")?;
+    assert_eq!(artist.popular.iter().map(|row| row.0.track_no).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+    let detail = lib.album_detail("album")?;
+    assert_eq!(detail.rating, Some(10.0));
+    assert_eq!(detail.stats.len(), 12);
+    assert_eq!(detail.stats["track1"], (2, None));
+    assert_eq!(detail.stats["track2"], (0, Some(8.0)));
+    assert_eq!(detail.stats["track12"], (1, Some(6.0)));
+    assert!(lib.album_detail("absent").is_err());
     Ok(())
 }
 

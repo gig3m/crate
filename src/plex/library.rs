@@ -459,7 +459,9 @@ impl Client {
             if filter.is_empty() {
                 return Ok::<_, anyhow::Error>(std::collections::HashSet::new());
             }
-            Ok(self.album_keys_where(section, &format!("artist.id={artist_key}&{filter}")).await?.into_iter().collect())
+            // These tags belong to a Plex artist. No local sort or listening
+            // history is needed to classify its albums.
+            Ok(self.plex_album_keys_where(section, &format!("artist.id={artist_key}&{filter}")).await?.into_iter().collect())
         };
         let small_f = if small.is_empty() { String::new() } else { format!("format={}", small.join(",")) };
         let live_f = if live.is_empty() { String::new() } else { format!("subformat={}", live.join(",")) };
@@ -620,31 +622,32 @@ impl Client {
             gain: audio.and_then(|a| num(a, "gain")),
             ..Default::default()
         };
-        if let Some(id) = audio.and_then(|s| s["id"].as_i64())
-            && let Ok(res) = self.get(&format!("/library/streams/{id}/levels?subsample={points}")).await
-            && let Ok(l) = res.json::<serde_json::Value>().await
-        {
-            let db: Vec<f64> =
-                l["MediaContainer"]["Level"].as_array().map(|a| a.iter().filter_map(|x| x["v"].as_f64()).collect()).unwrap_or_default();
-            if let Some(max) = db.iter().cloned().reduce(f64::max) {
-                // Show the top 24 dB of the track's own range.
-                let floor = max - 24.0;
-                d.levels = db.iter().map(|&x| (((x - floor) / (max - floor)).clamp(0.0, 1.0)) as f32).collect();
+        // Fetch both extras concurrently. Wait for both and keep either
+        // result even if the other request fails.
+        let levels = async {
+            let id = audio?.get("id")?.as_i64()?;
+            let res = self.get(&format!("/library/streams/{id}/levels?subsample={points}")).await.ok()?;
+            let l = res.json::<serde_json::Value>().await.ok()?;
+            let db: Vec<_> = l["MediaContainer"]["Level"].as_array()?.iter().filter_map(|x| x["v"].as_f64()).collect();
+            let max = db.iter().copied().reduce(f64::max)?;
+            // Show the top 24 dB of the track's own range.
+            let floor = max - 24.0;
+            Some(db.into_iter().map(|x| (((x - floor) / (max - floor)).clamp(0.0, 1.0)) as f32).collect())
+        };
+        let lyric = streams.iter().find(|s| s["streamType"].as_i64() == Some(4));
+        let lyrics = async {
+            let key = lyric?.get("key")?.as_str()?;
+            let res = self.request(reqwest::Method::GET, key).send().await.ok()?;
+            if !res.status().is_success() {
+                return None;
             }
-        }
-        // Timed lyrics: a streamType 4 LRC stream (LyricFind via the server agent).
-        if let Some(key) = streams.iter().find(|s| s["streamType"].as_i64() == Some(4)).and_then(|s| s["key"].as_str())
-            && let Ok(res) = self.request(reqwest::Method::GET, key).send().await
-            && res.status().is_success()
-            && let Ok(text) = res.text().await
-        {
-            d.lyrics = parse_lrc(&text);
-            d.lyrics_by = streams
-                .iter()
-                .find(|s| s["streamType"].as_i64() == Some(4))
-                .and_then(|s| s["provider"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            Some(parse_lrc(&res.text().await.ok()?))
+        };
+        let (levels, lyrics) = tokio::join!(levels, lyrics);
+        d.levels = levels.unwrap_or_default();
+        if let Some(lines) = lyrics {
+            d.lyrics = lines;
+            d.lyrics_by = lyric.and_then(|s| s["provider"].as_str()).unwrap_or_default().to_string();
         }
         Ok(d)
     }
@@ -663,20 +666,22 @@ impl Client {
 
     pub async fn artist(&self, key: &str, section: &str) -> anyhow::Result<ArtistInfo> {
         if external(key) { return self.library()?.index().artist(key); }
-        let meta: serde_json::Value = self.get(&format!("/library/metadata/{key}")).await?.json().await.context("artist")?;
+        let metadata = async {
+            let meta: serde_json::Value = self.get(&format!("/library/metadata/{key}")).await?.json().await.context("artist")?;
+            anyhow::ensure!(meta["MediaContainer"]["Metadata"][0].is_object(), "no such artist");
+            Ok(meta)
+        };
+        let tracks = async {
+            let path = format!(
+                "/library/sections/{section}/all?type=10&artist.id={key}&sort=viewCount:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=10"
+            );
+            self.get(&path).await?.json::<Envelope>().await.context("artist tracks")
+        };
+        let (meta, top) = tokio::try_join!(metadata, tracks)?;
         let m = &meta["MediaContainer"]["Metadata"][0];
-        anyhow::ensure!(m.is_object(), "no such artist");
         let tags = |k: &str| -> Vec<String> {
             m[k].as_array().map(|a| a.iter().filter_map(|t| t["tag"].as_str().map(String::from)).collect()).unwrap_or_default()
         };
-        let top: Envelope = self
-            .get(&format!(
-                "/library/sections/{section}/all?type=10&artist.id={key}&sort=viewCount:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=10"
-            ))
-            .await?
-            .json()
-            .await
-            .context("artist tracks")?;
         let popular = top
             .mc
             .metadata
@@ -891,6 +896,51 @@ mod listing_tests {
         header["UltraBlurColors"]["topRight"] = "invalid".into();
         assert_eq!(blur_colors(&header), None);
         assert_eq!(blur_colors(&serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn artist_requests_overlap_and_lyrics_survive_a_failed_waveform() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let server = async {
+            // Hold each pair until both requests have arrived, in either order.
+            for count in [2, 1, 2] {
+                let mut replies = Vec::new();
+                for _ in 0..count {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+                    }
+                    let path = head.split_whitespace().nth(1).unwrap();
+                    let (code, body) = match path {
+                        "/library/metadata/1" => (200, r#"{"MediaContainer":{"Metadata":[{"title":"Band"}]}}"#),
+                        p if p.starts_with("/library/sections/3/all?type=10&artist.id=1&") => (200, r#"{"MediaContainer":{"Metadata":[]}}"#),
+                        "/library/metadata/2" => (200, r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
+                            {"streamType":2,"id":5},{"streamType":4,"key":"/lyrics","provider":"Test"}
+                        ]}]}]}]}}"#),
+                        "/library/streams/5/levels?subsample=3" => (503, ""),
+                        "/lyrics" => (200, "[00:01.00]Example"),
+                        _ => panic!("unexpected request {path}"),
+                    };
+                    replies.push((reader.into_inner(), code, body));
+                }
+                for (mut stream, code, body) in replies {
+                    let reply = format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let requests = async {
+            assert_eq!(client.artist("1", "3").await.unwrap().title, "Band");
+            let detail = client.track_detail("2", 3).await.unwrap();
+            assert!(detail.levels.is_empty());
+            assert_eq!(detail.lyrics, [(1000, "Example".into())]);
+            assert_eq!(detail.lyrics_by, "Test");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(server, requests) }).await.unwrap();
     }
 
     #[test]

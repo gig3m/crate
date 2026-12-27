@@ -70,9 +70,10 @@ impl Client {
         lib.update_home_sources(&mut home);
         Ok(home)
     }
-    pub async fn album_keys_where(&self, section: &str, filter: &str) -> Result<Vec<String>> {
-        let Some(lib) = self.sources.as_ref() else { return self.plex_album_keys_where(section, filter).await };
-        let mut albums = lib.snapshot()?;
+    pub(crate) async fn album_order(&self, section: &str, filter: &str, albums: Arc<Vec<Album>>) -> Result<AlbumOrder> {
+        let Some(lib) = self.sources.as_ref() else {
+            return self.plex_album_keys_where(section, filter).await.map(AlbumOrder::Plex);
+        };
         let source = filter.split('&').find_map(|s| s.strip_prefix("source="));
         let query = filter.split('&').filter(|s| !s.starts_with("source=")).collect::<Vec<_>>().join("&");
         let sort = query.rsplit("sort=").next().unwrap_or_default();
@@ -88,7 +89,8 @@ impl Client {
         };
         let ranks: HashMap<_, _> = order.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
         let ratings = if query.contains("userRating>>=") { lib.scores("userRating:desc")? } else { HashMap::new() };
-        albums.retain(|a| {
+        let mut indices: Vec<_> = (0..albums.len()).filter(|&i| {
+            let a = &albums[i];
             if !external(&a.rating_key) {
                 return wants_plex && (!query.contains('&') || ranks.contains_key(&a.rating_key));
             }
@@ -102,23 +104,21 @@ impl Client {
                         .and_then(|v| v.parse::<u64>().ok())
                         .is_some_and(|min| ratings.get(&a.rating_key).is_some_and(|r| *r >= min))
             })
-        });
+        }).collect();
         match sort {
-            "titleSort" => albums.sort_by_cached_key(|a| a.title.to_lowercase()),
-            "artist.titleSort,titleSort" => albums.sort_by_cached_key(|a| (a.artist.to_lowercase(), a.title.to_lowercase())),
-            "year:desc" => albums.sort_by(|a, b| b.year.cmp(&a.year)),
+            "titleSort" => indices.sort_by_cached_key(|&i| albums[i].title.to_lowercase()),
+            "artist.titleSort,titleSort" => indices.sort_by_cached_key(|&i| (albums[i].artist.to_lowercase(), albums[i].title.to_lowercase())),
+            "year:desc" => indices.sort_by(|&i, &j| albums[j].year.cmp(&albums[i].year)),
             _ if !sort.starts_with("addedAt") => {
-                let scores = lib.scores(sort)?;
-                albums.sort_by_key(|a| {
-                    (
-                        std::cmp::Reverse(*scores.get(&a.rating_key).unwrap_or(&0)),
-                        ranks.get(&a.rating_key).copied().unwrap_or(usize::MAX),
-                    )
+                let scores = if sort == "userRating:desc" && query.contains("userRating>>=") { ratings } else { lib.scores(sort)? };
+                indices.sort_by_cached_key(|&i| {
+                    let key = &albums[i].rating_key;
+                    (std::cmp::Reverse(*scores.get(key).unwrap_or(&0)), ranks.get(key).copied().unwrap_or(usize::MAX))
                 });
             }
             _ => {}
         }
-        Ok(albums.into_iter().map(|a| a.rating_key).collect())
+        Ok(AlbumOrder::Snapshot { albums, indices })
     }
     pub async fn history(&self, section: &str, n: usize) -> Result<Vec<HistoryItem>> {
         let Some(lib) = self.sources.as_ref() else { return self.plex_history(section, n).await };
@@ -168,16 +168,28 @@ impl Index {
         self.by_album.get(key).and_then(|ids| ids.first()).map(|k| self.entries[k].codec.to_uppercase()).unwrap_or_default()
     }
     pub fn artist(&self, key: &str) -> Result<ArtistInfo> {
-        let tracks = self.tracks(key)?;
-        let t = &tracks[0];
+        let ids = self.track_ids(key)?;
+        let first = ids.first().context("Artist has no tracks")?;
+        let t = &self.entries[first].track;
         Ok(ArtistInfo {
             title: t.album_artist.clone(),
             thumb: t.thumb.clone(),
-            popular: tracks.iter().take(10).map(|t| (t.clone(), t.album_key.clone(), t.album_title.clone(), 0)).collect(),
+            popular: ids.iter().take(10).map(|id| {
+                let t = &self.entries[id].track;
+                (t.clone(), t.album_key.clone(), t.album_title.clone(), 0)
+            }).collect(),
             ..Default::default()
         })
     }
 }
+const RATING_SQL: &str = "SELECT value FROM rating WHERE id=?";
+
+fn read_rating(stmt: &mut rusqlite::Statement<'_>, index: &Index, key: &str) -> Result<Option<f32>> {
+    // A stored NULL clears an embedded rating. Only an absent row falls back.
+    let value = stmt.query_row([key], |r| r.get::<_, Option<f32>>(0)).optional()?;
+    Ok(value.unwrap_or_else(|| index.entries.get(key).and_then(|e| e.track.rating)))
+}
+
 impl Library {
     pub fn update_home_sources(&self, home: &mut Home) {
         home.rows.retain(|row| !external(&row.id));
@@ -211,8 +223,9 @@ impl Library {
             "All sources".into()
         };
         home.section_title = "Music".into();
+        let mut seen = HashSet::new();
         for album in &index.albums {
-            if let Ok(y) = album.year.parse::<u32>() {
+            if let Ok(y) = album.year.parse::<u32>() && seen.insert(y / 10) {
                 let decade = y / 10 * 10;
                 let choice = (format!("decade={decade}"), format!("{decade}s"));
                 if !home.decades.contains(&choice) {
@@ -264,8 +277,8 @@ impl Library {
     }
     pub fn rating(&self, key: &str) -> Result<Option<f32>> {
         let db = self.db.lock().unwrap();
-        let value = db.query_row("SELECT value FROM rating WHERE id=?", [key], |r| r.get::<_, Option<f32>>(0)).optional()?;
-        Ok(value.unwrap_or_else(|| self.index().entries.get(key).and_then(|e| e.track.rating)))
+        let mut stmt = db.prepare_cached(RATING_SQL)?;
+        read_rating(&mut stmt, &self.index(), key)
     }
     pub async fn rate(&self, key: &str, value: Option<u8>) -> Result<()> {
         if jelly(key) {
@@ -313,7 +326,10 @@ impl Library {
             if sort == "userRating:desc" && index.entries.contains_key(&id) {
                 continue;
             }
-            let album = index.entries.get(&id).map_or(id.clone(), |e| e.track.album_key.clone());
+            let album = match index.entries.get(&id) {
+                Some(e) => e.track.album_key.clone(),
+                None => id,
+            };
             let v = scores.entry(album).or_default();
             if sort == "viewCount:desc" { *v += score } else { *v = (*v).max(score) }
         }
@@ -337,10 +353,19 @@ impl Library {
     }
     pub fn album_detail(&self, key: &str) -> Result<AlbumDetail> {
         let index = self.index();
-        let mut detail = AlbumDetail { format: index.format(key), rating: self.rating(key)?, ..Default::default() };
-        for track in index.tracks(key)? {
-            let d = self.track_detail(&track.rating_key)?;
-            detail.stats.insert(track.rating_key, (d.plays, d.rating));
+        let ids = index.track_ids(key)?;
+        let db = self.db.lock().unwrap();
+        let mut ratings = db.prepare_cached(RATING_SQL)?;
+        let mut plays = db.prepare_cached("SELECT count(*) FROM history WHERE id=?")?;
+        let mut detail = AlbumDetail {
+            format: index.format(key),
+            rating: read_rating(&mut ratings, &index, key)?,
+            stats: HashMap::with_capacity(ids.len()),
+            ..Default::default()
+        };
+        for id in ids {
+            let count = plays.query_row([id], |r| r.get(0))?;
+            detail.stats.insert(id.clone(), (count, read_rating(&mut ratings, &index, id)?));
         }
         Ok(detail)
     }

@@ -2,6 +2,7 @@
 use crate::{
     Crate, View, library,
     plex::{self, Album, ArtResult, Track, TracksRequest},
+    providers::AlbumOrder,
     startup_mark,
 };
 use gpui::{Context, Image, ImageFormat};
@@ -191,8 +192,19 @@ impl Catalog {
         self.albums[p.first..=p.last].iter().find(|a| a.rating_key == key && !a.artist_key.is_empty())
     }
 
-    pub(crate) fn ordered_indices(&self, keys: &[String]) -> Vec<usize> {
-        keys.iter().filter_map(|key| self.positions(key).map(|p| p.last)).collect()
+    pub(crate) fn ordered_indices(&self, order: AlbumOrder) -> Vec<usize> {
+        let last = |key: &str| self.positions(key).map(|p| p.last);
+        match order {
+            AlbumOrder::Plex(keys) => keys.iter().filter_map(|key| last(key)).collect(),
+            AlbumOrder::Snapshot { albums, indices } => {
+                if Arc::ptr_eq(&albums, &self.albums) && self.positions.len() == albums.len() {
+                    return indices;
+                }
+                // Preserve the last-match rule for repeated keys, and never
+                // interpret an offset against a different catalog.
+                indices.into_iter().filter_map(|i| last(&albums[i].rating_key)).collect()
+            }
+        }
     }
 
     // Artist pages and mix covers need the unfiltered catalog order. Build
@@ -731,10 +743,22 @@ mod tests {
         assert_eq!(catalog.album_by_key("a").unwrap().artist, "Unknown");
         assert_eq!(catalog.album_with_artist("a").unwrap().artist_key, "band");
         assert!(catalog.album_by_key("missing").is_none());
-        assert_eq!(catalog.ordered_indices(&["b".into(), "gone".into(), "a".into(), "b".into()]), [1, 2, 1]);
+        let keys = AlbumOrder::Plex(vec!["b".into(), "gone".into(), "a".into(), "b".into()]);
+        assert_eq!(catalog.ordered_indices(keys), [1, 2, 1]);
+        let order = AlbumOrder::Snapshot { albums: catalog.albums().clone(), indices: vec![1, 0, 2] };
+        assert_eq!(catalog.ordered_indices(order), [1, 2, 2]);
         view = View::Album { ix: 0, tracks: None };
         catalog.replace(albums, &mut history, &mut view);
         assert!(matches!(view, View::Album { ix: 2, .. }));
+    }
+
+    #[test]
+    fn order_offsets_from_an_older_snapshot_are_remapped_by_key() {
+        let mut catalog = Catalog::new(0, mpsc::unbounded_channel().0);
+        let albums = Arc::new(vec![record("a", "", "A"), record("gone", "", "G"), record("b", "", "B")]);
+        let order = AlbumOrder::Snapshot { albums, indices: vec![1, 0, 2] };
+        catalog.replace(vec![record("b", "", "B"), record("a", "", "A")], &mut Default::default(), &mut View::Library);
+        assert_eq!(catalog.ordered_indices(order), [1, 0]);
     }
 
     #[test]
